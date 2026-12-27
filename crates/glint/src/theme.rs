@@ -1,5 +1,7 @@
 //! Colours, radius and shadows. Components take everything from here.
 
+use std::rc::Rc;
+
 use gpui::{App, BoxShadow, Global, Hsla, SharedString, hsla, point, px, rgb};
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 
@@ -234,6 +236,29 @@ pub fn init(cx: &mut App) {
     set(Theme::new(Mode::Dark, Accent::Violet), cx);
 }
 
+type Change = Rc<dyn Fn(&mut Theme)>;
+
+struct Custom(Change);
+
+impl Global for Custom {}
+
+/// Change any colour, the radius or the fonts, and keep the change when the mode or accent is
+/// switched: `theme::customize(|t| t.accent = rgb(0xff5500).into(), cx)`.
+pub fn customize(change: impl Fn(&mut Theme) + 'static, cx: &mut App) {
+    let change: Change = Rc::new(change);
+    cx.set_global(Custom(change));
+    let (mode, accent) = (cx.theme().mode, cx.theme().accent_name);
+    set(build(mode, accent, cx), cx);
+}
+
+fn build(mode: Mode, accent: Accent, cx: &App) -> Theme {
+    let mut theme = Theme::new(mode, accent);
+    if let Some(custom) = cx.try_global::<Custom>() {
+        (custom.0)(&mut theme);
+    }
+    theme
+}
+
 /// Replace the theme and repaint. Keeps the text inputs from `gpui-kit` in the same mode.
 pub fn set(theme: Theme, cx: &mut App) {
     let kit = match theme.mode {
@@ -251,10 +276,10 @@ pub fn set(theme: Theme, cx: &mut App) {
 
 pub fn set_mode(mode: Mode, cx: &mut App) {
     let accent = cx.theme().accent_name;
-    set(Theme::new(mode, accent), cx);
+    set(build(mode, accent, cx), cx);
 }
 
 pub fn set_accent(accent: Accent, cx: &mut App) {
     let mode = cx.theme().mode;
-    set(Theme::new(mode, accent), cx);
+    set(build(mode, accent, cx), cx);
 }

@@ -371,6 +371,26 @@ fn main() {
         if setting("theme").as_deref() == Some("light") {
             theme::set_mode(Mode::Light, cx);
         }
+        // `accent=ff5500` and `radius=4` restyle every component.
+        let accent = setting("accent").and_then(|hex| u32::from_str_radix(&hex, 16).ok());
+        let radius = setting("radius").and_then(|r| r.parse::<f32>().ok());
+        if accent.is_some() || radius.is_some() {
+            theme::customize(
+                move |t| {
+                    if let Some(hex) = accent {
+                        t.accent = gpui::rgb(hex).into();
+                        // Dark text on a pale accent, white on the rest.
+                        let [r, g, b] = [hex >> 16 & 255, hex >> 8 & 255, hex & 255];
+                        let light = 299 * r + 587 * g + 114 * b > 160_000;
+                        t.accent_fg = gpui::rgb(if light { 0x15171c } else { 0xffffff }).into();
+                    }
+                    if let Some(radius) = radius {
+                        t.radius = radius.clamp(0.0, 24.0);
+                    }
+                },
+                cx,
+            );
+        }
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

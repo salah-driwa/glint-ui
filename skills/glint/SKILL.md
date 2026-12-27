@@ -48,6 +48,7 @@ you need; each has the builder methods and working examples. Do not guess method
 - `use glint::prelude::*;` and `use gpui::prelude::*;` for the common traits.
 - Colours, radius and shadows come from `cx.theme()`. Switch with `glint::theme::set_mode` and
   `set_accent`; do not hard-code colours.
+  For brand colours or another radius, use `glint::theme::customize(|t| { t.accent = rgb(0xff5500).into(); }, cx)`.
 - Animation: `.motion(Motion::new(Entrance::SlideLeft).duration(500))` on components that offer it,
   `reveal::Appear` around anything else, `reveal::set_defaults` for the whole app.
 - Scrolling areas: `glint::scroll::ScrollView`, styled with `ScrollbarStyle`.
