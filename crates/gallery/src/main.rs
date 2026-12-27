@@ -409,3 +409,6 @@ fn main() {
         cx.activate(true);
     });
 }
+
+#[cfg(test)]
+mod sweep;

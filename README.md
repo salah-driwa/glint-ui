@@ -21,3 +21,9 @@ cargo run -p gallery
 - [skills/glint](skills/glint/SKILL.md): teaches a coding agent to build with Glint. Regenerate its
   reference with `python scripts/skill.py` after changing a component.
 
+## Tests
+
+`cargo test` runs the unit tests, the click and drag tests of the controls
+(`crates/glint/tests/events.rs`), and a sweep that opens every gallery demo in a headless window and
+pokes it (`crates/gallery/src/sweep.rs`, a few minutes; `SWEEP_ONLY=Card` for one demo). A sweep that
+stops at one demo means something there repaints for ever.

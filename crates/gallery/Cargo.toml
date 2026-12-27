@@ -17,3 +17,6 @@ workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 web-sys = { version = "0.3", features = ["Window", "Location", "UrlSearchParams"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

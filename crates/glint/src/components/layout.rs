@@ -307,7 +307,7 @@ impl RenderOnce for Card {
             .relative()
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_grow(1.0)
             .gap_3()
             .p(px(self.padding))
             .when_some(self.width, |d, w| d.w(px(w)))
@@ -322,10 +322,6 @@ impl RenderOnce for Card {
             .children(self.children)
             .when_some(self.footer, |d, footer| {
                 d.child(div().pt_3().border_t_1().border_color(t.border).child(footer))
-            })
-            .on_hover(move |over, _, cx| {
-                let over = *over;
-                update(&hovered, cx, |h| *h = over);
             })
             .when_some(self.on_click, |d, click| {
                 d.cursor_pointer()
@@ -356,7 +352,19 @@ impl RenderOnce for Card {
             self.index.0,
             self.index.1,
         )
-        .child(lifted)
+        // The hover area stays put, so the card cannot lift itself off the pointer.
+        .child(
+            div()
+                .id(sub_id(&self.id, "hit"))
+                .flex()
+                .flex_col()
+                .flex_none()
+                .on_hover(move |over, _, cx| {
+                    let over = *over;
+                    update(&hovered, cx, |h| *h = over);
+                })
+                .child(lifted),
+        )
     }
 }
 
@@ -749,10 +757,6 @@ impl RenderOnce for BentoGrid {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(cell.title))
                 .when_some(cell.description, |d, text| {
                     d.child(div().text_size(px(12.0)).text_color(t.fg_muted).child(text))
-                })
-                .on_hover(move |over, _, cx| {
-                    let over = *over;
-                    update(&hovered, cx, |h| *h = over);
                 });
             let (surface, raised) = (t.surface, t.surface_raised);
             let (border, accent) = (t.border, t.accent);
@@ -780,7 +784,12 @@ impl RenderOnce for BentoGrid {
                 .min_w_0()
                 .col_span(cols)
                 .row_span(span)
-                .child(tile);
+                .child(tile)
+                .id(sub_id(&id, "hit"))
+                .on_hover(move |over, _, cx| {
+                    let over = *over;
+                    update(&hovered, cx, |h| *h = over);
+                });
             grid = grid.child(arrive(&view, how, format!("tile-{ix}"), ix, count, slot));
         }
         grid

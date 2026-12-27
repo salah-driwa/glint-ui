@@ -2055,16 +2055,6 @@ impl RenderOnce for AvatarGroup {
                                     .child(name),
                             ),
                     )
-                })
-                .on_hover(move |is_over, _, cx| {
-                    let is_over = *is_over;
-                    update(&hovered, cx, |h| {
-                        if is_over {
-                            *h = Some(ix);
-                        } else if *h == Some(ix) {
-                            *h = None;
-                        }
-                    });
                 });
             let slot = slot.with_spring(
                 sub_id(&self.id, format!("lift-{ix}")),
@@ -2075,7 +2065,18 @@ impl RenderOnce for AvatarGroup {
                 .relative()
                 .flex_none()
                 .when(ix > 0, |d| d.ml(px(overlap)))
-                .child(slot);
+                .child(slot)
+                .id(sub_id(&self.id, format!("hit-{ix}")))
+                .on_hover(move |is_over, _, cx| {
+                    let is_over = *is_over;
+                    update(&hovered, cx, |h| {
+                        if is_over {
+                            *h = Some(ix);
+                        } else if *h == Some(ix) {
+                            *h = None;
+                        }
+                    });
+                });
             row = row.child(arrive(&view, how, format!("face-{ix}"), ix, count, place));
         }
         if rest > 0 {
