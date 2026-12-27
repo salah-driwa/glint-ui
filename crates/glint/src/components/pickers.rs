@@ -813,7 +813,7 @@ impl RenderOnce for Combobox {
         });
 
         let text = state.read(cx).value();
-        let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        let focused = gpui::Focusable::focus_handle(&state, cx).is_focused(window);
         let selected = *chosen.read(cx);
         // The picked label in the box is not a search.
         let showing_choice = selected
@@ -1881,7 +1881,7 @@ impl RenderOnce for Mentions {
         });
 
         let text = state.read(cx).value();
-        let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        let focused = gpui::Focusable::focus_handle(&state, cx).is_focused(window);
         let found = mention_query(&text);
         let at = found.map(|(at, _)| at);
         let query = found.map(|(_, q)| q.to_lowercase()).unwrap_or_default();

@@ -2,7 +2,7 @@
 
 use std::{rc::Rc, time::Duration};
 
-use gpui::{Animation, AnimationExt as _, Empty, PathBuilder, Render, SpringConfig, prelude::*, quad};
+use gpui::{AnimationExt as _, Empty, PathBuilder, Render, SpringConfig, prelude::*, quad};
 
 use crate::components::button::Size;
 use crate::overlay::{probe, trigger_bounds};

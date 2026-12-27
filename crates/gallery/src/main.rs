@@ -1,5 +1,7 @@
 //! The preview app: grouped sidebar, search, light/dark and accent switch.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod demo;
 mod pages;
 
@@ -21,8 +23,14 @@ impl Gallery {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search components"));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        // `GLINT_PAGE=3` opens on the fourth page.
+        let page = std::env::var("GLINT_PAGE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|ix| *ix < PAGES.len())
+            .unwrap_or(0);
         Gallery {
-            page: 0,
+            page,
             search,
             scroll: ScrollHandle::new(),
         }
@@ -153,9 +161,12 @@ impl Gallery {
         );
         for (title, demo) in found {
             let id = SharedString::from(format!("{title}/{}", demo.name));
-            let stage = window.with_id(ElementId::Name(id), |window| (demo.render)(window, cx));
+            let stage = window.with_id(ElementId::Name(id.clone()), |window| (demo.render)(window, cx));
+            // The card carries the same id, because components render later, inside it.
+            // Without it, two demos using one component id would share its state.
             body = body.child(
                 div()
+                    .id(ElementId::Name(id))
                     .flex()
                     .flex_col()
                     .flex_none()

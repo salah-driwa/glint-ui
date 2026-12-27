@@ -1,7 +1,7 @@
 //! Layers that float above the page: popups next to a trigger, and full-window layers.
 
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Entity, IntoElement, ParentElement, Pixels, Styled, Window, anchored,
+    Anchor, AnyElement, App, Bounds, Entity, InteractiveElement as _, IntoElement, ParentElement, Pixels, Styled, Window, anchored,
     canvas, deferred, div, point, px,
 };
 
