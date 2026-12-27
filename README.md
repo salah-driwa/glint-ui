@@ -14,3 +14,10 @@ Run the gallery (Rust 1.100+):
 cargo run -p gallery
 # open on one page:  $env:GLINT_PAGE=3; cargo run -p gallery
 ```
+
+## Website and agent skill
+
+- [glint-site](https://github.com/salah-driwa/glint-site): every component live in the browser, with its code.
+- [skills/glint](skills/glint/SKILL.md): teaches a coding agent to build with Glint. Regenerate its
+  reference with `python scripts/skill.py` after changing a component.
+

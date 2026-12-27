@@ -1,0 +1,59 @@
+---
+name: glint
+description: Build desktop UIs in Rust with GPUI using the Glint component library (buttons, forms, pickers, tables, charts, overlays, animations, themes, scrollbars). Use when making or changing a GPUI app, dashboard, tool window or any Rust GUI in a project that has, or should have, Glint.
+---
+
+# Glint
+
+Components for Rust GPUI. Use a Glint component before drawing your own with `div()`.
+
+## Add it to a project
+
+Needs Rust 1.100 or newer (edition 2024). `Cargo.toml`:
+
+```toml
+[dependencies]
+glint = { git = "https://github.com/salah-driwa/glint-ui" }
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-kit = "=1.0.0"
+```
+
+The repository is private. The machine needs GitHub access (`gh auth login`), and cargo should use
+git's sign-in: add `.cargo/config.toml` with `[net]` and `git-fetch-with-cli = true`.
+Keep these exact versions: GPUI changes its API between releases.
+
+The first build compiles GPUI and takes several minutes. Ask the user before building if they have not
+asked you to run it.
+
+## Start from the example
+
+[dashboard.rs](dashboard.rs) is a complete app (stat tiles, a line chart, a table, a scrolling page)
+that compiles. Copy it to `src/main.rs` and change it.
+
+The parts every app needs: `gpui_platform::application()`, `.with_assets(gpui_kit::assets::AllAssets)`
+for icons, `glint::init(cx)` before opening a window, and the window root setting `bg`, `text_color`
+and `font_family` from `cx.theme()`.
+
+## Find a component
+
+[references/index.md](references/index.md) lists every type and which file has it. Read only the file
+you need; each has the builder methods and working examples. Do not guess method names.
+
+## Rules
+
+- Each component takes an id, unique among its siblings. Two with the same id share state.
+- Values are controlled: hold them in your view or with `glint::state::keyed`, and set them back in
+  `on_change`.
+- `use glint::prelude::*;` and `use gpui::prelude::*;` for the common traits.
+- Colours, radius and shadows come from `cx.theme()`. Switch with `glint::theme::set_mode` and
+  `set_accent`; do not hard-code colours.
+- Animation: `.motion(Motion::new(Entrance::SlideLeft).duration(500))` on components that offer it,
+  `reveal::Appear` around anything else, `reveal::set_defaults` for the whole app.
+- Scrolling areas: `glint::scroll::ScrollView`, styled with `ScrollbarStyle`.
+
+## In a browser
+
+The library also compiles to `wasm32-unknown-unknown`. A web app must add its own fonts
+("Inter Variable", "Fira Mono" and "Noto Sans") with `cx.text_system().add_fonts`, and turn off
+`web-threads` (default features of `gpui_platform` and `gpui-kit`) unless it builds with nightly.

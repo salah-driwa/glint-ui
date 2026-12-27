@@ -1,4 +1,4 @@
-# Showcase website: plan (not started)
+# Showcase website: plan (built: see the glint-site repository)
 
 Goal: a site like the React and Tailwind component libraries, in its own repo (`glint-site`), where each
 component shows how it looks and moves, with its code.
