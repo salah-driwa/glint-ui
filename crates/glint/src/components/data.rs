@@ -1,0 +1,2996 @@
+//! Tables, lists, trees, small data marks, code views and draggable collections.
+
+use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{
+    AnimationExt as _, ClipboardItem, DragMoveEvent, HighlightStyle, ImageSource, ObjectFit, Render,
+    ScrollStrategy, StyledText, UniformListScrollHandle, img, prelude::*, uniform_list,
+};
+
+use crate::components::button::{Button, ButtonVariant, Size};
+use crate::components::layout::{Card, Collapsible};
+use crate::input::{Input, text_state};
+use crate::prelude::*;
+use crate::state::{Handler, keyed, sub_id, update};
+
+type Draw = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement + 'static>;
+
+/// The little square used for row selection.
+fn tick(on: bool, partial: bool, t: &Theme) -> gpui::Div {
+    let filled = on || partial;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(if filled { t.accent } else { t.border_strong })
+        .when(filled, |d| {
+            d.bg(t.accent).child(
+                Icon::new(if on { "check" } else { "minus" })
+                    .size(11.0)
+                    .color(t.accent_fg),
+            )
+        })
+}
+
+// ---------------------------------------------------------------- Table and DataTable
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ColumnAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone)]
+pub struct Column {
+    title: SharedString,
+    width: Option<f32>,
+    align: ColumnAlign,
+    sortable: bool,
+}
+
+impl Column {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Column {
+            title: title.into(),
+            width: None,
+            align: ColumnAlign::Left,
+            sortable: false,
+        }
+    }
+
+    /// A fixed width; without one the column shares what is left.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn align(mut self, align: ColumnAlign) -> Self {
+        self.align = align;
+        self
+    }
+
+    pub fn sortable(mut self) -> Self {
+        self.sortable = true;
+        self
+    }
+
+    fn cell(&self) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .overflow_hidden()
+            .map(|d| match self.width {
+                Some(w) => d.w(px(w)).flex_none(),
+                None => d.flex_1().min_w_0(),
+            })
+            .map(|d| match self.align {
+                ColumnAlign::Left => d,
+                ColumnAlign::Center => d.justify_center(),
+                ColumnAlign::Right => d.justify_end(),
+            })
+    }
+}
+
+/// One table value: what is shown, and what it sorts and filters by.
+#[derive(Clone)]
+pub struct Cell {
+    text: SharedString,
+    number: Option<f64>,
+    draw: Option<Draw>,
+}
+
+impl Cell {
+    /// An element of your own, sorted and filtered as `text`.
+    pub fn custom<E: IntoElement + 'static>(
+        text: impl Into<SharedString>,
+        f: impl Fn(&mut Window, &mut App) -> E + 'static,
+    ) -> Self {
+        Cell {
+            text: text.into(),
+            number: None,
+            draw: Some(Rc::new(move |window: &mut Window, cx: &mut App| {
+                f(window, cx).into_any_element()
+            })),
+        }
+    }
+}
+
+impl From<&str> for Cell {
+    fn from(text: &str) -> Self {
+        Cell {
+            text: text.to_string().into(),
+            number: None,
+            draw: None,
+        }
+    }
+}
+
+impl From<String> for Cell {
+    fn from(text: String) -> Self {
+        Cell {
+            text: text.into(),
+            number: None,
+            draw: None,
+        }
+    }
+}
+
+impl From<f64> for Cell {
+    fn from(n: f64) -> Self {
+        Cell {
+            text: n.to_string().into(),
+            number: Some(n),
+            draw: None,
+        }
+    }
+}
+
+struct TableState {
+    /// Column index and whether ascending.
+    sort: Option<(usize, bool)>,
+    selected: BTreeSet<usize>,
+    page: usize,
+    query: String,
+    /// Bumped on sort and page changes so rows animate in again.
+    version: usize,
+}
+
+/// Sortable, selectable rows under a header that stays put.
+#[derive(IntoElement)]
+pub struct Table {
+    id: ElementId,
+    columns: Vec<Column>,
+    rows: Vec<Vec<Cell>>,
+    selectable: bool,
+    max_height: Option<f32>,
+    filterable: bool,
+    page_size: Option<usize>,
+    on_select: Option<ValueHandler<Vec<usize>>>,
+}
+
+impl Table {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Table {
+            id: id.into(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            selectable: false,
+            max_height: None,
+            filterable: false,
+            page_size: None,
+            on_select: None,
+        }
+    }
+
+    pub fn column(mut self, column: Column) -> Self {
+        self.columns.push(column);
+        self
+    }
+
+    pub fn row(mut self, cells: impl IntoIterator<Item = Cell>) -> Self {
+        self.rows.push(cells.into_iter().collect());
+        self
+    }
+
+    pub fn selectable(mut self) -> Self {
+        self.selectable = true;
+        self
+    }
+
+    /// Rows scroll beneath the header once they are taller than this.
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = Some(height);
+        self
+    }
+
+    pub fn filterable(mut self) -> Self {
+        self.filterable = true;
+        self
+    }
+
+    pub fn page_size(mut self, size: usize) -> Self {
+        self.page_size = Some(size.max(1));
+        self
+    }
+
+    /// Called with the positions, as added, of the selected rows.
+    pub fn on_select(mut self, f: impl Fn(&Vec<usize>, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(f));
+        self
+    }
+}
+
+/// A [`Table`] with a filter box and pages.
+pub struct DataTable;
+
+impl DataTable {
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new(id: impl Into<ElementId>) -> Table {
+        Table::new(id).filterable().page_size(8)
+    }
+}
+
+impl RenderOnce for Table {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let state = keyed(sub_id(&self.id, "table"), window, cx, || TableState {
+            sort: None,
+            selected: BTreeSet::new(),
+            page: 0,
+            query: String::new(),
+            version: 0,
+        });
+        let search = self
+            .filterable
+            .then(|| text_state(sub_id(&self.id, "filter"), "Filter rows", window, cx));
+        let query = search
+            .as_ref()
+            .map(|s| s.read(cx).value().to_lowercase())
+            .unwrap_or_default();
+        if state.read(cx).query != query {
+            let query = query.clone();
+            state.update(cx, |s, _| {
+                s.query = query;
+                s.page = 0;
+                s.version += 1;
+            });
+        }
+
+        let (sort, selected, page, version) = {
+            let s = state.read(cx);
+            (s.sort, s.selected.clone(), s.page, s.version)
+        };
+
+        let mut order: Vec<usize> = (0..self.rows.len())
+            .filter(|&ix| {
+                query.is_empty()
+                    || self.rows[ix]
+                        .iter()
+                        .any(|c| c.text.to_lowercase().contains(&query))
+            })
+            .collect();
+        if let Some((col, ascending)) = sort {
+            order.sort_by(|&a, &b| {
+                let (a, b) = (self.rows[a].get(col), self.rows[b].get(col));
+                let ord = match (a, b) {
+                    (Some(a), Some(b)) => match (a.number, b.number) {
+                        (Some(a), Some(b)) => a.total_cmp(&b),
+                        _ => a.text.to_lowercase().cmp(&b.text.to_lowercase()),
+                    },
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if ascending { ord } else { ord.reverse() }
+            });
+        }
+        let total = order.len();
+        let size = self.page_size.unwrap_or(total.max(1));
+        let pages = total.div_ceil(size).max(1);
+        let page = page.min(pages - 1);
+        let shown: Vec<usize> = order.iter().copied().skip(page * size).take(size).collect();
+
+        let on_select = self.on_select;
+        let all = !order.is_empty() && order.iter().all(|ix| selected.contains(ix));
+        let some = !all && order.iter().any(|ix| selected.contains(ix));
+
+        let mut header = div()
+            .flex()
+            .flex_none()
+            .h(px(36.0))
+            .bg(t.surface_raised)
+            .border_b_1()
+            .border_color(t.border)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.fg_muted);
+        if self.selectable {
+            let state = state.clone();
+            let on_select = on_select.clone();
+            let order = order.clone();
+            header = header.child(
+                div()
+                    .id(sub_id(&self.id, "all"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(px(40.0))
+                    .cursor_pointer()
+                    .child(tick(all, some, &t))
+                    .on_click(move |_, window, cx| {
+                        update(&state, cx, |s| {
+                            for ix in &order {
+                                if all {
+                                    s.selected.remove(ix);
+                                } else {
+                                    s.selected.insert(*ix);
+                                }
+                            }
+                        });
+                        if let Some(f) = &on_select {
+                            let list: Vec<usize> = state.read(cx).selected.iter().copied().collect();
+                            f(&list, window, cx);
+                        }
+                    }),
+            );
+        }
+        for (col, column) in self.columns.iter().enumerate() {
+            let active = sort.filter(|s| s.0 == col).map(|s| s.1);
+            let state = state.clone();
+            let sortable = column.sortable;
+            header = header.child(
+                column
+                    .cell()
+                    .id(sub_id(&self.id, format!("head-{col}")))
+                    .child(column.title.clone())
+                    .when(sortable, |d| {
+                        let icon = match active {
+                            Some(true) => "arrow-up",
+                            Some(false) => "arrow-down",
+                            None => "chevrons-up-down",
+                        };
+                        let color = if active.is_some() { t.accent } else { t.fg_subtle };
+                        d.cursor_pointer()
+                            .hover(|s| s.text_color(t.fg))
+                            .child(Icon::new(icon).size(12.0).color(color))
+                            .on_click(move |_, _, cx| {
+                                update(&state, cx, |s| {
+                                    s.sort = match s.sort {
+                                        Some((c, true)) if c == col => Some((col, false)),
+                                        Some((c, false)) if c == col => None,
+                                        _ => Some((col, true)),
+                                    };
+                                    s.version += 1;
+                                })
+                            })
+                    }),
+            );
+        }
+
+        let mut body = div().flex().flex_col();
+        for &ix in &shown {
+            let on = selected.contains(&ix);
+            let mut row = div()
+                .id(sub_id(&self.id, format!("row-{ix}")))
+                .relative()
+                .flex()
+                .flex_none()
+                .min_h(px(40.0))
+                .border_b_1()
+                .border_color(t.border)
+                .when(on, |d| d.bg(t.soft(Tone::Accent)))
+                .when(!on, |d| d.hover(|s| s.bg(t.surface_raised)));
+            if self.selectable {
+                let state = state.clone();
+                let on_select = on_select.clone();
+                row = row
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .w(px(40.0))
+                            .child(tick(on, false, &t)),
+                    )
+                    .on_click(move |_, window, cx| {
+                        update(&state, cx, |s| {
+                            if !s.selected.remove(&ix) {
+                                s.selected.insert(ix);
+                            }
+                        });
+                        if let Some(f) = &on_select {
+                            let list: Vec<usize> = state.read(cx).selected.iter().copied().collect();
+                            f(&list, window, cx);
+                        }
+                    });
+            }
+            for (col, column) in self.columns.iter().enumerate() {
+                let cell = self.rows[ix].get(col);
+                row = row.child(column.cell().when_some(cell, |d, cell| match &cell.draw {
+                    Some(draw) => d.child(draw(window, cx)),
+                    None => d.child(div().truncate().child(cell.text.clone())),
+                }));
+            }
+            body = body.child(row.with_animation(
+                sub_id(&self.id, format!("in-{ix}-{version}")),
+                motion::once(280),
+                |row, v| row.opacity(v).left(px(10.0 * (1.0 - v))),
+            ));
+        }
+        if shown.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .py_6()
+                    .text_color(t.fg_subtle)
+                    .child("Nothing to show"),
+            );
+        }
+
+        let pager = self.page_size.map(|_| {
+            let back = state.clone();
+            let next = state.clone();
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_2()
+                .text_size(px(12.0))
+                .text_color(t.fg_muted)
+                .child(format!("{total} rows, {} selected", selected.len()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new(sub_id(&self.id, "prev"))
+                                .icon("chevron-left")
+                                .variant(ButtonVariant::Ghost)
+                                .size(Size::Sm)
+                                .disabled(page == 0)
+                                .on_click(move |_, _, cx| {
+                                    update(&back, cx, |s| {
+                                        s.page = page.saturating_sub(1);
+                                        s.version += 1;
+                                    })
+                                }),
+                        )
+                        .child(format!("Page {} of {pages}", page + 1))
+                        .child(
+                            Button::new(sub_id(&self.id, "next"))
+                                .icon("chevron-right")
+                                .variant(ButtonVariant::Ghost)
+                                .size(Size::Sm)
+                                .disabled(page + 1 >= pages)
+                                .on_click(move |_, _, cx| {
+                                    update(&next, cx, |s| {
+                                        s.page = page + 1;
+                                        s.version += 1;
+                                    })
+                                }),
+                        ),
+                )
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface)
+            .when_some(search, |d, search| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(t.border)
+                        .child(Icon::new("search").size(14.0).color(t.fg_subtle))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&search).appearance(false).bordered(false)),
+                        ),
+                )
+            })
+            .child(header)
+            .child(
+                div()
+                    .id(sub_id(&self.id, "body"))
+                    .when_some(self.max_height, |d, h| d.max_h(px(h)).overflow_y_scroll())
+                    .child(body),
+            )
+            .when_some(pager, |d, pager| d.child(pager))
+    }
+}
+
+// ---------------------------------------------------------------- VirtualList
+
+type DrawItem = Rc<dyn Fn(usize, &mut Window, &mut App) -> AnyElement + 'static>;
+
+struct VirtualState {
+    handle: UniformListScrollHandle,
+    jumped: Option<usize>,
+}
+
+/// Draws only the rows in view, so it can hold any number. Rows must be the same height.
+#[derive(IntoElement)]
+pub struct VirtualList {
+    id: ElementId,
+    count: usize,
+    height: f32,
+    scroll_to: Option<usize>,
+    item: DrawItem,
+}
+
+impl VirtualList {
+    pub fn new<E: IntoElement + 'static>(
+        id: impl Into<ElementId>,
+        count: usize,
+        item: impl Fn(usize, &mut Window, &mut App) -> E + 'static,
+    ) -> Self {
+        VirtualList {
+            id: id.into(),
+            count,
+            height: 240.0,
+            scroll_to: None,
+            item: Rc::new(move |ix, window: &mut Window, cx: &mut App| {
+                item(ix, window, cx).into_any_element()
+            }),
+        }
+    }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// Scroll to this row whenever the value changes.
+    pub fn scroll_to(mut self, ix: usize) -> Self {
+        self.scroll_to = Some(ix);
+        self
+    }
+}
+
+impl RenderOnce for VirtualList {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let state = keyed(sub_id(&self.id, "virtual"), window, cx, || VirtualState {
+            handle: UniformListScrollHandle::new(),
+            jumped: None,
+        });
+        let handle = state.read(cx).handle.clone();
+        if state.read(cx).jumped != self.scroll_to {
+            if let Some(ix) = self.scroll_to {
+                handle.scroll_to_item(ix, ScrollStrategy::Top);
+            }
+            let to = self.scroll_to;
+            state.update(cx, |s, _| s.jumped = to);
+        }
+        let item = self.item;
+        div()
+            .flex_none()
+            .w_full()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface)
+            .child(
+                uniform_list(self.id, self.count, move |range, window, cx| {
+                    range.map(|ix| item(ix, window, cx)).collect::<Vec<_>>()
+                })
+                .track_scroll(&handle)
+                .w_full()
+                .h(px(self.height)),
+            )
+    }
+}
+
+// ---------------------------------------------------------------- Tree and FileTree
+
+#[derive(Clone)]
+pub struct TreeNode {
+    id: SharedString,
+    label: SharedString,
+    icon: Option<SharedString>,
+    detail: Option<SharedString>,
+    children: Vec<TreeNode>,
+}
+
+impl TreeNode {
+    pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        TreeNode {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            detail: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    /// Small text at the end of the row.
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn child(mut self, child: TreeNode) -> Self {
+        self.children.push(child);
+        self
+    }
+}
+
+struct TreeState {
+    open: HashSet<SharedString>,
+    selected: Option<SharedString>,
+}
+
+/// Nested rows that unfold.
+#[derive(IntoElement)]
+pub struct Tree {
+    id: ElementId,
+    nodes: Vec<TreeNode>,
+    expanded: Vec<SharedString>,
+    on_select: Option<ValueHandler<SharedString>>,
+}
+
+impl Tree {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Tree {
+            id: id.into(),
+            nodes: Vec::new(),
+            expanded: Vec::new(),
+            on_select: None,
+        }
+    }
+
+    pub fn node(mut self, node: TreeNode) -> Self {
+        self.nodes.push(node);
+        self
+    }
+
+    /// Node ids open at first.
+    pub fn expanded<S: Into<SharedString>>(mut self, ids: impl IntoIterator<Item = S>) -> Self {
+        self.expanded = ids.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn on_select(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(f));
+        self
+    }
+}
+
+struct TreeDraw {
+    id: ElementId,
+    t: Theme,
+    state: Entity<TreeState>,
+    open: HashSet<SharedString>,
+    selected: Option<SharedString>,
+    on_select: Option<ValueHandler<SharedString>>,
+}
+
+impl TreeDraw {
+    fn node(&self, node: TreeNode) -> AnyElement {
+        let t = &self.t;
+        let branch = !node.children.is_empty();
+        let open = self.open.contains(&node.id);
+        let on = self.selected.as_ref() == Some(&node.id);
+        let id = sub_id(&self.id, &node.id);
+        let state = self.state.clone();
+        let on_select = self.on_select.clone();
+        let key = node.id.clone();
+
+        let icon = node.icon.map(|name| {
+            if open && name.as_ref() == "folder" {
+                SharedString::from("folder-open")
+            } else {
+                name
+            }
+        });
+        let chevron = div().w(px(14.0)).flex_none().when(branch, |d| {
+            let color = t.fg_subtle;
+            d.child(div().with_spring(
+                sub_id(&id, "chevron"),
+                motion::spring(motion::SNAPPY, if open { 0.25 } else { 0.0 }),
+                move |d, v| d.child(Icon::new("chevron-right").size(14.0).color(color).rotate(v)),
+            ))
+        });
+        let row = div()
+            .id(id.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(28.0))
+            .px_2()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .when(on, |d| d.bg(t.soft(Tone::Accent)))
+            .when(!on, |d| d.hover(|s| s.bg(t.surface_raised)))
+            .child(chevron)
+            .when_some(icon, |d, name| {
+                let color = if on || (branch && open) {
+                    t.accent
+                } else {
+                    t.fg_muted
+                };
+                d.child(Icon::new(name).size(14.0).color(color))
+            })
+            .child(div().flex_1().min_w_0().truncate().child(node.label))
+            .when_some(node.detail, |d, detail| {
+                d.child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(detail))
+            })
+            .on_click(move |_, window, cx| {
+                update(&state, cx, |s| {
+                    s.selected = Some(key.clone());
+                    if branch && !s.open.remove(&key) {
+                        s.open.insert(key.clone());
+                    }
+                });
+                if let Some(f) = &on_select {
+                    f(&key, window, cx);
+                }
+            });
+
+        let mut out = div().flex().flex_col().flex_none().child(row);
+        if branch {
+            let children: Vec<AnyElement> = node.children.into_iter().map(|c| self.node(c)).collect();
+            out = out.child(
+                Collapsible::new(sub_id(&id, "children")).open(open).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .ml(px(14.0))
+                        .pl(px(6.0))
+                        .border_l_1()
+                        .border_color(t.border)
+                        .children(children),
+                ),
+            );
+        }
+        out.into_any_element()
+    }
+}
+
+impl RenderOnce for Tree {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let expanded = self.expanded;
+        let state = keyed(sub_id(&self.id, "tree"), window, cx, move || TreeState {
+            open: expanded.into_iter().collect(),
+            selected: None,
+        });
+        let draw = {
+            let s = state.read(cx);
+            TreeDraw {
+                id: self.id.clone(),
+                t: cx.theme().clone(),
+                state: state.clone(),
+                open: s.open.clone(),
+                selected: s.selected.clone(),
+                on_select: self.on_select,
+            }
+        };
+        let rows: Vec<AnyElement> = self.nodes.into_iter().map(|n| draw.node(n)).collect();
+        div().flex().flex_col().flex_none().w_full().children(rows)
+    }
+}
+
+fn file_icon(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("") {
+        "rs" | "js" | "ts" | "tsx" | "jsx" | "py" | "go" | "c" | "cpp" | "html" | "css" => "file-code",
+        "json" | "toml" | "yaml" | "yml" => "file-braces",
+        "md" | "txt" => "file-text",
+        "png" | "jpg" | "jpeg" | "svg" | "gif" => "file-image",
+        "lock" => "file-lock",
+        "zip" | "gz" | "tar" => "file-archive",
+        _ => "file",
+    }
+}
+
+fn insert_path(nodes: &mut Vec<TreeNode>, parts: &[&str], prefix: &str) {
+    let Some((head, rest)) = parts.split_first() else {
+        return;
+    };
+    let path = if prefix.is_empty() {
+        head.to_string()
+    } else {
+        format!("{prefix}/{head}")
+    };
+    let at = match nodes.iter().position(|n| n.label.as_ref() == *head) {
+        Some(at) => at,
+        None => {
+            let icon = if rest.is_empty() {
+                file_icon(head)
+            } else {
+                "folder"
+            };
+            nodes.push(TreeNode::new(path.clone(), head.to_string()).icon(icon));
+            nodes.len() - 1
+        }
+    };
+    insert_path(&mut nodes[at].children, rest, &path);
+}
+
+fn sort_files(nodes: &mut [TreeNode]) {
+    nodes.sort_by(|a, b| {
+        (a.children.is_empty(), a.label.to_lowercase()).cmp(&(b.children.is_empty(), b.label.to_lowercase()))
+    });
+    for node in nodes {
+        sort_files(&mut node.children);
+    }
+}
+
+/// A [`Tree`] built from slash separated paths, folders first, with icons by file type.
+#[derive(IntoElement)]
+pub struct FileTree {
+    tree: Tree,
+    paths: Vec<SharedString>,
+}
+
+impl FileTree {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        FileTree {
+            tree: Tree::new(id),
+            paths: Vec::new(),
+        }
+    }
+
+    pub fn paths<S: Into<SharedString>>(mut self, paths: impl IntoIterator<Item = S>) -> Self {
+        self.paths.extend(paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Folder paths open at first.
+    pub fn expanded<S: Into<SharedString>>(mut self, ids: impl IntoIterator<Item = S>) -> Self {
+        self.tree = self.tree.expanded(ids);
+        self
+    }
+
+    pub fn on_select(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self {
+        self.tree = self.tree.on_select(f);
+        self
+    }
+}
+
+impl RenderOnce for FileTree {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut nodes = Vec::new();
+        for path in &self.paths {
+            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            insert_path(&mut nodes, &parts, "");
+        }
+        sort_files(&mut nodes);
+        let mut tree = self.tree;
+        tree.nodes = nodes;
+        tree
+    }
+}
+
+// ---------------------------------------------------------------- Timeline
+
+pub struct TimelineItem {
+    title: SharedString,
+    time: Option<SharedString>,
+    description: Option<SharedString>,
+    icon: Option<SharedString>,
+    tone: Tone,
+    pending: bool,
+}
+
+impl TimelineItem {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        TimelineItem {
+            title: title.into(),
+            time: None,
+            description: None,
+            icon: None,
+            tone: Tone::Accent,
+            pending: false,
+        }
+    }
+
+    pub fn time(mut self, time: impl Into<SharedString>) -> Self {
+        self.time = Some(time.into());
+        self
+    }
+
+    pub fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = Some(text.into());
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    /// Not done yet: a hollow, breathing marker.
+    pub fn pending(mut self) -> Self {
+        self.pending = true;
+        self
+    }
+}
+
+/// Events down a line, arriving one after another.
+#[derive(IntoElement)]
+pub struct Timeline {
+    id: ElementId,
+    items: Vec<TimelineItem>,
+}
+
+impl Timeline {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Timeline {
+            id: id.into(),
+            items: Vec::new(),
+        }
+    }
+
+    pub fn item(mut self, item: TimelineItem) -> Self {
+        self.items.push(item);
+        self
+    }
+}
+
+impl RenderOnce for Timeline {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let count = self.items.len();
+        let mut list = div().flex().flex_col().flex_none().w_full();
+        for (ix, item) in self.items.into_iter().enumerate() {
+            let color = t.tone(item.tone);
+            let dot = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(26.0))
+                .rounded_full()
+                .border_2()
+                .border_color(color)
+                .when(!item.pending, |d| d.bg(t.soft(item.tone)))
+                .when_some(item.icon, |d, name| {
+                    d.child(Icon::new(name).size(13.0).color(color))
+                });
+            let dot = if item.pending {
+                dot.with_animation(
+                    sub_id(&self.id, format!("pulse-{ix}")),
+                    motion::looping(1600),
+                    |d, v| d.opacity(0.45 + 0.55 * (v * std::f32::consts::PI).sin()),
+                )
+                .into_any_element()
+            } else {
+                dot.into_any_element()
+            };
+            let row = div()
+                .relative()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .items_center()
+                        .child(dot)
+                        .when(ix + 1 < count, |d| {
+                            d.child(div().flex_1().w(px(2.0)).min_h(px(18.0)).bg(t.border))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .pb_4()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().font_weight(FontWeight::MEDIUM).child(item.title))
+                                .when_some(item.time, |d, time| {
+                                    d.child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(time))
+                                }),
+                        )
+                        .when_some(item.description, |d, text| {
+                            d.child(div().text_size(px(12.0)).text_color(t.fg_muted).child(text))
+                        }),
+                );
+            list = list.child(row.with_animation(
+                sub_id(&self.id, format!("item-{ix}")),
+                motion::linear(300 + 90 * count as u64),
+                move |row, v| {
+                    let v = motion::stagger(v, ix, count);
+                    row.opacity(v).left(px(-14.0 * (1.0 - v)))
+                },
+            ));
+        }
+        list
+    }
+}
+
+// ---------------------------------------------------------------- Descriptions
+
+/// Labelled values in columns.
+#[derive(IntoElement)]
+pub struct Descriptions {
+    cols: u16,
+    bordered: bool,
+    items: Vec<(SharedString, SharedString, u16)>,
+}
+
+impl Descriptions {
+    pub fn new(cols: u16) -> Self {
+        Descriptions {
+            cols: cols.max(1),
+            bordered: false,
+            items: Vec::new(),
+        }
+    }
+
+    pub fn bordered(mut self) -> Self {
+        self.bordered = true;
+        self
+    }
+
+    pub fn item(self, label: impl Into<SharedString>, value: impl Into<SharedString>) -> Self {
+        self.wide(label, value, 1)
+    }
+
+    /// An item across several columns.
+    pub fn wide(mut self, label: impl Into<SharedString>, value: impl Into<SharedString>, span: u16) -> Self {
+        self.items.push((label.into(), value.into(), span.max(1)));
+        self
+    }
+}
+
+impl RenderOnce for Descriptions {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let (cols, bordered) = (self.cols, self.bordered);
+        div()
+            .grid()
+            .grid_cols(cols)
+            .w_full()
+            .when(!bordered, |d| d.gap_3())
+            .when(bordered, |d| {
+                d.rounded(px(t.radius)).border_1().border_color(t.border)
+            })
+            .children(self.items.into_iter().map(|(name, value, span)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .col_span(span.min(cols))
+                    .when(bordered, |d| {
+                        d.px_3().py_2().border_b_1().border_r_1().border_color(t.border)
+                    })
+                    .child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(name))
+                    .child(value)
+            }))
+    }
+}
+
+// ---------------------------------------------------------------- Stat
+
+type Format = Rc<dyn Fn(f32) -> String + 'static>;
+
+/// One big figure with its name and change. A number counts up into place.
+#[derive(IntoElement)]
+pub struct Stat {
+    id: ElementId,
+    label: SharedString,
+    value: SharedString,
+    number: Option<(f32, Format)>,
+    delta: Option<f32>,
+    icon: Option<SharedString>,
+    width: f32,
+}
+
+impl Stat {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Stat {
+            id: id.into(),
+            label: label.into(),
+            value: SharedString::default(),
+            number: None,
+            delta: None,
+            icon: None,
+            width: 190.0,
+        }
+    }
+
+    pub fn value(mut self, value: impl Into<SharedString>) -> Self {
+        self.value = value.into();
+        self
+    }
+
+    pub fn number(mut self, value: f32, format: impl Fn(f32) -> String + 'static) -> Self {
+        self.number = Some((value, Rc::new(format)));
+        self
+    }
+
+    /// Change in percent; the sign picks the colour and arrow.
+    pub fn delta(mut self, percent: f32) -> Self {
+        self.delta = Some(percent);
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+}
+
+impl RenderOnce for Stat {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let figure = div().text_size(px(26.0)).font_weight(FontWeight::BOLD);
+        let figure = match self.number {
+            Some((value, format)) => figure
+                .with_spring(
+                    sub_id(&self.id, "count"),
+                    motion::spring(motion::GENTLE, value).from(0.0),
+                    move |d, v| d.child(format(v)),
+                )
+                .into_any_element(),
+            None => figure.child(self.value).into_any_element(),
+        };
+        Card::new(sub_id(&self.id, "card"))
+            .hoverable()
+            .width(self.width)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    .text_color(t.fg_muted)
+                    .child(self.label)
+                    .when_some(self.icon, |d, name| {
+                        d.child(Icon::new(name).size(15.0).color(t.accent))
+                    }),
+            )
+            .child(figure)
+            .when_some(self.delta, |d, delta| {
+                let up = delta >= 0.0;
+                let color = if up { t.success } else { t.danger };
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(12.0))
+                        .text_color(color)
+                        .child(
+                            Icon::new(if up { "trending-up" } else { "trending-down" })
+                                .size(13.0)
+                                .color(color),
+                        )
+                        .child(format!("{delta:+.1}%")),
+                )
+            })
+    }
+}
+
+// ---------------------------------------------------------------- Badge, Indicator, Tag
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BadgeVariant {
+    #[default]
+    Soft,
+    Solid,
+    Outline,
+}
+
+/// A short label for a state.
+#[derive(IntoElement)]
+pub struct Badge {
+    text: SharedString,
+    tone: Tone,
+    variant: BadgeVariant,
+    dot: bool,
+    icon: Option<SharedString>,
+}
+
+impl Badge {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Badge {
+            text: text.into(),
+            tone: Tone::Accent,
+            variant: BadgeVariant::Soft,
+            dot: false,
+            icon: None,
+        }
+    }
+
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn variant(mut self, variant: BadgeVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    pub fn dot(mut self) -> Self {
+        self.dot = true;
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+}
+
+impl RenderOnce for Badge {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let color = t.tone(self.tone);
+        let ink = if self.variant == BadgeVariant::Solid {
+            t.accent_fg
+        } else {
+            color
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(20.0))
+            .rounded_full()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ink)
+            .map(|d| match self.variant {
+                BadgeVariant::Soft => d.bg(t.soft(self.tone)),
+                BadgeVariant::Solid => d.bg(color),
+                BadgeVariant::Outline => d.border_1().border_color(color.opacity(0.6)),
+            })
+            .when(self.dot, |d| d.child(div().size(px(6.0)).rounded_full().bg(ink)))
+            .when_some(self.icon, |d, name| {
+                d.child(Icon::new(name).size(11.0).color(ink))
+            })
+            .child(self.text)
+    }
+}
+
+/// A dot or count pinned to the corner of something.
+#[derive(IntoElement)]
+pub struct Indicator {
+    id: ElementId,
+    count: Option<usize>,
+    tone: Tone,
+    processing: bool,
+    child: AnyElement,
+}
+
+impl Indicator {
+    pub fn new(id: impl Into<ElementId>, child: impl IntoElement) -> Self {
+        Indicator {
+            id: id.into(),
+            count: None,
+            tone: Tone::Danger,
+            processing: false,
+            child: child.into_any_element(),
+        }
+    }
+
+    /// Zero hides the indicator.
+    pub fn count(mut self, count: usize) -> Self {
+        self.count = Some(count);
+        self
+    }
+
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    /// A ring that keeps spreading out.
+    pub fn processing(mut self) -> Self {
+        self.processing = true;
+        self
+    }
+}
+
+impl RenderOnce for Indicator {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let color = t.tone(self.tone);
+        let count = self.count;
+        let mut out = div().relative().flex_none().child(self.child);
+        if count == Some(0) {
+            return out;
+        }
+        if self.processing {
+            out = out.child(
+                div()
+                    .absolute()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(color)
+                    .with_animation(sub_id(&self.id, "ring"), motion::looping(1400), |d, v| {
+                        let size = 10.0 + 14.0 * v;
+                        d.size(px(size))
+                            .top(px(-size / 2.0))
+                            .right(px(-size / 2.0))
+                            .opacity(1.0 - v)
+                    }),
+            );
+        }
+        let badge = div()
+            .absolute()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(color)
+            .border_2()
+            .border_color(t.surface)
+            .text_color(t.accent_fg)
+            .text_size(px(10.0))
+            .font_weight(FontWeight::BOLD)
+            .when_some(count, |d, n| {
+                d.px(px(4.0))
+                    .child(if n > 99 { "99+".to_string() } else { n.to_string() })
+            });
+        let full = if count.is_some() { 18.0 } else { 11.0 };
+        // Replays whenever the count changes, so a new number pops.
+        out.child(badge.with_animation(
+            sub_id(&self.id, format!("pop-{}", count.unwrap_or(0))),
+            motion::linear(360),
+            move |d, v| {
+                let size = full * (0.4 + 0.6 * motion::ease_out_back(v));
+                d.min_w(px(size))
+                    .h(px(size))
+                    .top(px(-size / 2.0))
+                    .right(px(-size / 2.0))
+            },
+        ))
+    }
+}
+
+/// A keyword chip, removable when given `on_close`.
+#[derive(IntoElement)]
+pub struct Tag {
+    id: ElementId,
+    text: SharedString,
+    tone: Tone,
+    icon: Option<SharedString>,
+    on_close: Option<Handler>,
+}
+
+impl Tag {
+    pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
+        Tag {
+            id: id.into(),
+            text: text.into(),
+            tone: Tone::Neutral,
+            icon: None,
+            on_close: None,
+        }
+    }
+
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn on_close(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for Tag {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let color = t.tone(self.tone);
+        let chip = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(24.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(color.opacity(0.35))
+            .bg(t.soft(self.tone))
+            .text_size(px(12.0))
+            .when_some(self.icon, |d, name| {
+                d.child(Icon::new(name).size(12.0).color(color))
+            })
+            .child(self.text)
+            .when_some(self.on_close, |d, close| {
+                d.child(
+                    div()
+                        .id(sub_id(&self.id, "close"))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color.opacity(0.25)))
+                        .child(Icon::new("x").size(12.0).color(color))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            close(window, cx)
+                        }),
+                )
+            });
+        motion::enter(sub_id(&self.id, "enter"), (0.0, 6.0), motion::BASE, chip)
+    }
+}
+
+// ---------------------------------------------------------------- Avatar and AvatarGroup
+
+fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// A person as a picture, or their initials on a colour of their own.
+#[derive(IntoElement)]
+pub struct Avatar {
+    name: SharedString,
+    image: Option<ImageSource>,
+    size: f32,
+    square: bool,
+    status: Option<Tone>,
+}
+
+impl Avatar {
+    pub fn new(name: impl Into<SharedString>) -> Self {
+        Avatar {
+            name: name.into(),
+            image: None,
+            size: 36.0,
+            square: false,
+            status: None,
+        }
+    }
+
+    pub fn image(mut self, source: impl Into<ImageSource>) -> Self {
+        self.image = Some(source.into());
+        self
+    }
+
+    pub fn size(mut self, size: f32) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn square(mut self) -> Self {
+        self.square = true;
+        self
+    }
+
+    /// A presence dot in the corner.
+    pub fn status(mut self, tone: Tone) -> Self {
+        self.status = Some(tone);
+        self
+    }
+}
+
+impl RenderOnce for Avatar {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let size = self.size;
+        let radius = if self.square { size * 0.25 } else { size / 2.0 };
+        let hash = self
+            .name
+            .bytes()
+            .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
+        let color = t.series(hash);
+        let face = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .rounded(px(radius))
+            .bg(motion::mix(t.surface, color, 0.28))
+            .text_color(color)
+            .text_size(px(size * 0.36))
+            .font_weight(FontWeight::BOLD)
+            .map(|d| match self.image {
+                Some(source) => d.child(
+                    img(source)
+                        .size(px(size))
+                        .rounded(px(radius))
+                        .object_fit(ObjectFit::Cover),
+                ),
+                None => d.child(initials(&self.name)),
+            });
+        div()
+            .relative()
+            .flex_none()
+            .child(face)
+            .when_some(self.status, |d, tone| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .size(px(size * 0.3))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(t.surface)
+                        .bg(t.tone(tone)),
+                )
+            })
+    }
+}
+
+/// Overlapping avatars; the one under the pointer rises and names itself.
+#[derive(IntoElement)]
+pub struct AvatarGroup {
+    id: ElementId,
+    names: Vec<SharedString>,
+    max: usize,
+    size: f32,
+}
+
+impl AvatarGroup {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        AvatarGroup {
+            id: id.into(),
+            names: Vec::new(),
+            max: 5,
+            size: 36.0,
+        }
+    }
+
+    pub fn names<S: Into<SharedString>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.names.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn max(mut self, max: usize) -> Self {
+        self.max = max.max(1);
+        self
+    }
+
+    pub fn size(mut self, size: f32) -> Self {
+        self.size = size;
+        self
+    }
+}
+
+impl RenderOnce for AvatarGroup {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let hovered = keyed(sub_id(&self.id, "hover"), window, cx, || None::<usize>);
+        let over = *hovered.read(cx);
+        let size = self.size;
+        let rest = self.names.len().saturating_sub(self.max);
+        let overlap = -size * 0.25;
+        let mut row = div().flex().items_center().pt(px(24.0));
+        for (ix, name) in self.names.into_iter().take(self.max).enumerate() {
+            let on = over == Some(ix);
+            let hovered = hovered.clone();
+            let slot = div()
+                .id(sub_id(&self.id, format!("face-{ix}")))
+                .relative()
+                .flex_none()
+                .when(ix > 0, |d| d.ml(px(overlap)))
+                .rounded_full()
+                .border_2()
+                .border_color(t.surface)
+                .bg(t.surface)
+                .child(Avatar::new(name.clone()).size(size))
+                .when(on, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(size + 6.0))
+                            .left(px(-30.0))
+                            .w(px(size + 60.0))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .rounded(px(6.0))
+                                    .bg(t.fg)
+                                    .text_color(t.bg)
+                                    .text_size(px(11.0))
+                                    .whitespace_nowrap()
+                                    .child(name),
+                            ),
+                    )
+                })
+                .on_hover(move |is_over, _, cx| {
+                    let is_over = *is_over;
+                    update(&hovered, cx, |h| {
+                        if is_over {
+                            *h = Some(ix);
+                        } else if *h == Some(ix) {
+                            *h = None;
+                        }
+                    });
+                });
+            row = row.child(slot.with_spring(
+                sub_id(&self.id, format!("lift-{ix}")),
+                motion::spring(motion::BOUNCY, if on { 1.0 } else { 0.0 }),
+                |d, v| d.top(px(-6.0 * v)),
+            ));
+        }
+        if rest > 0 {
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .ml(px(overlap))
+                    .size(px(size + 4.0))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(t.surface)
+                    .bg(t.surface_raised)
+                    .text_size(px(12.0))
+                    .text_color(t.fg_muted)
+                    .child(format!("+{rest}")),
+            );
+        }
+        row
+    }
+}
+
+// ---------------------------------------------------------------- Kbd
+
+/// Keys drawn as keycaps.
+#[derive(IntoElement)]
+pub struct Kbd {
+    keys: Vec<SharedString>,
+}
+
+impl Kbd {
+    pub fn new(key: impl Into<SharedString>) -> Self {
+        Kbd {
+            keys: vec![key.into()],
+        }
+    }
+
+    pub fn combo<S: Into<SharedString>>(keys: impl IntoIterator<Item = S>) -> Self {
+        Kbd {
+            keys: keys.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl RenderOnce for Kbd {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .children(self.keys.into_iter().map(|key| {
+                div()
+                    .flex()
+                    .justify_center()
+                    .px(px(6.0))
+                    .min_w(px(22.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_b(px(3.0))
+                    .border_color(t.border_strong)
+                    .bg(t.surface_raised)
+                    .font_family(t.mono_family.clone())
+                    .text_size(px(11.0))
+                    .child(key)
+            }))
+    }
+}
+
+// ---------------------------------------------------------------- CodeBlock
+
+const KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "class", "const", "continue", "crate", "def", "else", "enum", "export",
+    "false", "fn", "for", "from", "function", "if", "impl", "import", "in", "let", "loop", "match", "mod",
+    "move", "mut", "new", "null", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+    "trait", "true", "type", "use", "var", "where", "while",
+];
+
+/// Coloured byte ranges of one line, in order and not overlapping.
+fn highlight(line: &str, hash_comments: bool, t: &Theme) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let color = |c: Hsla| HighlightStyle {
+        color: Some(c),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if (c == '/' && line[start..].starts_with("//")) || (c == '#' && hash_comments) {
+            out.push((start..line.len(), color(t.fg_subtle)));
+            break;
+        }
+        if c == '"' || c == '`' {
+            let mut end = line.len();
+            let mut escaped = false;
+            for (i, d) in chars.by_ref() {
+                if d == c && !escaped {
+                    end = i + d.len_utf8();
+                    break;
+                }
+                escaped = d == '\\' && !escaped;
+            }
+            out.push((start..end, color(t.success)));
+        } else if c.is_alphanumeric() || c == '_' {
+            let mut end = start + c.len_utf8();
+            while let Some(&(i, d)) = chars.peek() {
+                if !(d.is_alphanumeric() || d == '_') {
+                    break;
+                }
+                end = i + d.len_utf8();
+                chars.next();
+            }
+            let word = &line[start..end];
+            if c.is_ascii_digit() {
+                out.push((start..end, color(t.warning)));
+            } else if KEYWORDS.contains(&word) {
+                out.push((start..end, color(t.accent)));
+            } else if c.is_uppercase() {
+                out.push((start..end, color(t.info)));
+            }
+        }
+    }
+    out
+}
+
+/// Code with line numbers, light colouring and a copy button.
+#[derive(IntoElement)]
+pub struct CodeBlock {
+    id: ElementId,
+    code: SharedString,
+    title: Option<SharedString>,
+    language: SharedString,
+    numbers: bool,
+    max_height: Option<f32>,
+}
+
+impl CodeBlock {
+    pub fn new(id: impl Into<ElementId>, code: impl Into<SharedString>) -> Self {
+        CodeBlock {
+            id: id.into(),
+            code: code.into(),
+            title: None,
+            language: "rust".into(),
+            numbers: true,
+            max_height: None,
+        }
+    }
+
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Only decides whether `#` starts a comment.
+    pub fn language(mut self, language: impl Into<SharedString>) -> Self {
+        self.language = language.into();
+        self
+    }
+
+    pub fn line_numbers(mut self, numbers: bool) -> Self {
+        self.numbers = numbers;
+        self
+    }
+
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = Some(height);
+        self
+    }
+}
+
+impl RenderOnce for CodeBlock {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        // Counts copies, so an older timer cannot reset a newer tick early.
+        let copied = keyed(sub_id(&self.id, "copied"), window, cx, || (0usize, false));
+        let done = copied.read(cx).1;
+        let code = self.code.clone();
+        let hash = matches!(
+            self.language.as_ref(),
+            "python" | "py" | "toml" | "yaml" | "sh" | "bash"
+        );
+
+        let copy = Button::new(sub_id(&self.id, "copy"))
+            .icon(if done { "check" } else { "copy" })
+            .variant(ButtonVariant::Ghost)
+            .tone(if done { Tone::Success } else { Tone::Neutral })
+            .size(Size::Sm)
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                let turn = copied.update(cx, |s, cx| {
+                    s.0 += 1;
+                    s.1 = true;
+                    cx.notify();
+                    s.0
+                });
+                let weak = copied.downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(1500)).await;
+                        cx.update(|_, cx| {
+                            weak.update(cx, |s, cx| {
+                                if s.0 == turn {
+                                    s.1 = false;
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        })
+                        .ok();
+                    })
+                    .detach();
+            });
+
+        let numbers = self.numbers;
+        let lines = self.code.lines().enumerate().map(|(ix, line)| {
+            let line = line.replace('\t', "    ");
+            let spans = highlight(&line, hash, &t);
+            let line = if line.is_empty() { " ".to_string() } else { line };
+            div()
+                .flex()
+                .flex_none()
+                .gap_3()
+                .px_3()
+                .hover(|s| s.bg(t.surface_raised))
+                .when(numbers, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .justify_end()
+                            .w(px(26.0))
+                            .text_color(t.fg_subtle)
+                            .child((ix + 1).to_string()),
+                    )
+                })
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .child(StyledText::new(line).with_highlights(spans)),
+                )
+        });
+        let lines: Vec<_> = lines.collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_sunken)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(t.border)
+                    .text_size(px(12.0))
+                    .text_color(t.fg_muted)
+                    .child(self.title.unwrap_or_else(|| self.language.clone()))
+                    .child(copy),
+            )
+            .child(
+                div()
+                    .id(sub_id(&self.id, "lines"))
+                    .flex()
+                    .flex_col()
+                    .py_2()
+                    .overflow_x_scroll()
+                    .when_some(self.max_height, |d, h| d.max_h(px(h)).overflow_y_scroll())
+                    .font_family(t.mono_family.clone())
+                    .text_size(px(12.0))
+                    .children(lines),
+            )
+    }
+}
+
+// ---------------------------------------------------------------- JsonViewer
+
+enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    Map(Vec<(String, Json)>),
+}
+
+struct Parser<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&mut self) -> Option<char> {
+        while self.chars.peek().is_some_and(|c| c.is_whitespace()) {
+            self.chars.next();
+        }
+        self.chars.peek().copied()
+    }
+
+    fn expect(&mut self, want: char) -> Result<(), String> {
+        if self.peek() == Some(want) {
+            self.chars.next();
+            Ok(())
+        } else {
+            Err(format!("expected '{want}'"))
+        }
+    }
+
+    fn word(&mut self) -> String {
+        let mut word = String::new();
+        while let Some(&c) = self.chars.peek() {
+            if !(c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.')) {
+                break;
+            }
+            word.push(c);
+            self.chars.next();
+        }
+        word
+    }
+
+    fn text(&mut self) -> Result<String, String> {
+        self.expect('"')?;
+        let mut out = String::new();
+        loop {
+            match self.chars.next().ok_or("unterminated string")? {
+                '"' => return Ok(out),
+                '\\' => match self.chars.next().ok_or("unterminated escape")? {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'u' => {
+                        let hex: String = self.chars.by_ref().take(4).collect();
+                        let code = u32::from_str_radix(&hex, 16).map_err(|_| "bad escape")?;
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
+                    other => out.push(other),
+                },
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn value(&mut self) -> Result<Json, String> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return Err("nested too deeply".into());
+        }
+        let value = match self.peek().ok_or("unexpected end")? {
+            '"' => Json::Text(self.text()?),
+            '{' => {
+                self.chars.next();
+                let mut items = Vec::new();
+                while self.peek() != Some('}') {
+                    let key = self.text()?;
+                    self.expect(':')?;
+                    items.push((key, self.value()?));
+                    if self.peek() != Some(',') {
+                        break;
+                    }
+                    self.chars.next();
+                }
+                self.expect('}')?;
+                Json::Map(items)
+            }
+            '[' => {
+                self.chars.next();
+                let mut items = Vec::new();
+                while self.peek() != Some(']') {
+                    items.push(self.value()?);
+                    if self.peek() != Some(',') {
+                        break;
+                    }
+                    self.chars.next();
+                }
+                self.expect(']')?;
+                Json::List(items)
+            }
+            _ => {
+                let word = self.word();
+                match word.as_str() {
+                    "null" => Json::Null,
+                    "true" => Json::Bool(true),
+                    "false" => Json::Bool(false),
+                    _ if word.parse::<f64>().is_ok() => Json::Number(word),
+                    _ => return Err(format!("unexpected '{word}'")),
+                }
+            }
+        };
+        self.depth -= 1;
+        Ok(value)
+    }
+}
+
+fn parse_json(source: &str) -> Result<Json, String> {
+    let mut parser = Parser {
+        chars: source.chars().peekable(),
+        depth: 0,
+    };
+    let value = parser.value()?;
+    match parser.peek() {
+        None => Ok(value),
+        Some(c) => Err(format!("unexpected '{c}' after the value")),
+    }
+}
+
+/// JSON as a tree whose objects and lists fold.
+#[derive(IntoElement)]
+pub struct JsonViewer {
+    id: ElementId,
+    source: SharedString,
+    depth: usize,
+}
+
+impl JsonViewer {
+    pub fn new(id: impl Into<ElementId>, source: impl Into<SharedString>) -> Self {
+        JsonViewer {
+            id: id.into(),
+            source: source.into(),
+            depth: 2,
+        }
+    }
+
+    /// How many levels start open.
+    pub fn open_depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
+    }
+}
+
+struct JsonDraw {
+    id: ElementId,
+    t: Theme,
+    state: Entity<HashSet<String>>,
+    /// Paths flipped from their starting state.
+    flipped: HashSet<String>,
+    depth: usize,
+}
+
+impl JsonDraw {
+    fn value(&self, key: Option<String>, value: Json, path: String, level: usize) -> AnyElement {
+        let t = &self.t;
+        let line = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(22.0))
+            .px_1()
+            .rounded(px(4.0));
+        let name = key.map(|k| div().text_color(t.info).child(format!("{k}:")));
+        let (open_mark, close_mark, children): (&str, &str, Vec<(Option<String>, Json)>) = match value {
+            Json::Map(items) => ("{", "}", items.into_iter().map(|(k, v)| (Some(k), v)).collect()),
+            Json::List(items) => ("[", "]", items.into_iter().map(|v| (None, v)).collect()),
+            scalar => {
+                let (text, color) = match scalar {
+                    Json::Text(s) => (format!("\"{}\"", s.escape_debug()), t.success),
+                    Json::Number(n) => (n, t.warning),
+                    Json::Bool(b) => (b.to_string(), t.accent),
+                    _ => ("null".to_string(), t.fg_subtle),
+                };
+                return line
+                    .pl(px(18.0))
+                    .when_some(name, |d, n| d.child(n))
+                    .child(div().text_color(color).whitespace_nowrap().child(text))
+                    .into_any_element();
+            }
+        };
+
+        let count = children.len();
+        let open = (level < self.depth) != self.flipped.contains(&path);
+        let id = sub_id(&self.id, &path);
+        let state = self.state.clone();
+        let flip = path.clone();
+        let head = line
+            .id(id.clone())
+            .cursor_pointer()
+            .hover(|s| s.bg(t.surface_raised))
+            .child(
+                Icon::new(if open { "chevron-down" } else { "chevron-right" })
+                    .size(14.0)
+                    .color(t.fg_subtle),
+            )
+            .when_some(name, |d, n| d.child(n))
+            .child(if open {
+                open_mark.to_string()
+            } else {
+                format!("{open_mark} {count} {close_mark}")
+            })
+            .on_click(move |_, _, cx| {
+                update(&state, cx, |s| {
+                    if !s.remove(&flip) {
+                        s.insert(flip.clone());
+                    }
+                })
+            });
+
+        // Closed branches are not built, so a large document stays cheap.
+        let rows: Vec<AnyElement> = if open {
+            children
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (k, v))| self.value(k, v, format!("{path}.{ix}"), level + 1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(head)
+            .child(
+                Collapsible::new(sub_id(&id, "children")).open(open).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .ml(px(10.0))
+                        .pl(px(6.0))
+                        .border_l_1()
+                        .border_color(t.border)
+                        .children(rows)
+                        .child(div().pl(px(4.0)).text_color(t.fg_muted).child(close_mark)),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+impl RenderOnce for JsonViewer {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = keyed(sub_id(&self.id, "json"), window, cx, HashSet::<String>::new);
+        let t = cx.theme().clone();
+        let body = match parse_json(&self.source) {
+            Ok(value) => JsonDraw {
+                id: self.id.clone(),
+                t: t.clone(),
+                flipped: state.read(cx).clone(),
+                state,
+                depth: self.depth,
+            }
+            .value(None, value, "$".to_string(), 0),
+            Err(error) => div()
+                .text_color(t.danger)
+                .child(format!("Not valid JSON: {error}"))
+                .into_any_element(),
+        };
+        div()
+            .id(self.id)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .p_2()
+            .overflow_x_scroll()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_sunken)
+            .font_family(t.mono_family.clone())
+            .text_size(px(12.0))
+            .child(body)
+    }
+}
+
+// ---------------------------------------------------------------- DiffView
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Same,
+    Added,
+    Removed,
+}
+
+/// Lines of `old` turned into `new`, by longest common subsequence.
+fn diff<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(Change, &'a str)> {
+    let (n, m) = (old.len(), new.len());
+    // Very large inputs would need too big a table; show them as replaced.
+    if n.saturating_mul(m) > 4_000_000 {
+        return old
+            .iter()
+            .map(|l| (Change::Removed, *l))
+            .chain(new.iter().map(|l| (Change::Added, *l)))
+            .collect();
+    }
+    let width = m + 1;
+    let mut table = vec![0u32; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i * width + j] = if old[i] == new[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < n || j < m {
+        if i < n && j < m && old[i] == new[j] {
+            out.push((Change::Same, old[i]));
+            i += 1;
+            j += 1;
+        } else if i < n && (j == m || table[(i + 1) * width + j] >= table[i * width + j + 1]) {
+            out.push((Change::Removed, old[i]));
+            i += 1;
+        } else {
+            out.push((Change::Added, new[j]));
+            j += 1;
+        }
+    }
+    out
+}
+
+/// What changed between two texts, line by line.
+#[derive(IntoElement)]
+pub struct DiffView {
+    id: ElementId,
+    old: SharedString,
+    new: SharedString,
+    title: Option<SharedString>,
+    max_height: Option<f32>,
+}
+
+impl DiffView {
+    pub fn new(id: impl Into<ElementId>, old: impl Into<SharedString>, new: impl Into<SharedString>) -> Self {
+        DiffView {
+            id: id.into(),
+            old: old.into(),
+            new: new.into(),
+            title: None,
+            max_height: None,
+        }
+    }
+
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = Some(height);
+        self
+    }
+}
+
+impl RenderOnce for DiffView {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let old: Vec<&str> = self.old.lines().collect();
+        let new: Vec<&str> = self.new.lines().collect();
+        let changes = diff(&old, &new);
+        let added = changes.iter().filter(|c| c.0 == Change::Added).count();
+        let removed = changes.iter().filter(|c| c.0 == Change::Removed).count();
+
+        let (mut before, mut after) = (0, 0);
+        let mut rows = Vec::new();
+        for (change, line) in changes {
+            if change != Change::Added {
+                before += 1;
+            }
+            if change != Change::Removed {
+                after += 1;
+            }
+            let (sign, tone, a, b) = match change {
+                Change::Same => (" ", None, Some(before), Some(after)),
+                Change::Added => ("+", Some(Tone::Success), None, Some(after)),
+                Change::Removed => ("-", Some(Tone::Danger), Some(before), None),
+            };
+            let number = |n: Option<usize>| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .w(px(30.0))
+                    .text_color(t.fg_subtle)
+                    .child(n.map(|n| n.to_string()).unwrap_or_default())
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_2()
+                    .px_2()
+                    .when_some(tone, |d, tone| d.bg(t.soft(tone)))
+                    .child(number(a))
+                    .child(number(b))
+                    .child(div().w(px(10.0)).flex_none().child(sign))
+                    .child(div().whitespace_nowrap().child(line.replace('\t', "    "))),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_sunken)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(t.border)
+                    .text_size(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(t.fg_muted)
+                            .child(self.title.unwrap_or_else(|| "Changes".into())),
+                    )
+                    .child(div().text_color(t.success).child(format!("+{added}")))
+                    .child(div().text_color(t.danger).child(format!("-{removed}"))),
+            )
+            .child(
+                div()
+                    .id(self.id)
+                    .flex()
+                    .flex_col()
+                    .py_1()
+                    .overflow_x_scroll()
+                    .when_some(self.max_height, |d, h| d.max_h(px(h)).overflow_y_scroll())
+                    .font_family(t.mono_family.clone())
+                    .text_size(px(12.0))
+                    .children(rows),
+            )
+    }
+}
+
+// ---------------------------------------------------------------- KanbanBoard
+
+#[derive(Clone)]
+pub struct KanbanCard {
+    pub id: SharedString,
+    pub title: SharedString,
+    pub description: Option<SharedString>,
+    pub tag: Option<(SharedString, Tone)>,
+}
+
+impl KanbanCard {
+    pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
+        KanbanCard {
+            id: id.into(),
+            title: title.into(),
+            description: None,
+            tag: None,
+        }
+    }
+
+    pub fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = Some(text.into());
+        self
+    }
+
+    pub fn tag(mut self, text: impl Into<SharedString>, tone: Tone) -> Self {
+        self.tag = Some((text.into(), tone));
+        self
+    }
+}
+
+#[derive(Clone)]
+pub struct KanbanColumn {
+    pub id: SharedString,
+    pub title: SharedString,
+    pub cards: Vec<KanbanCard>,
+}
+
+impl KanbanColumn {
+    pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
+        KanbanColumn {
+            id: id.into(),
+            title: title.into(),
+            cards: Vec::new(),
+        }
+    }
+
+    pub fn card(mut self, card: KanbanCard) -> Self {
+        self.cards.push(card);
+        self
+    }
+}
+
+/// A card dropped somewhere new: into `column`, above `before` or at the end.
+#[derive(Clone, Debug)]
+pub struct KanbanMove {
+    pub card: SharedString,
+    pub column: SharedString,
+    pub before: Option<SharedString>,
+}
+
+/// Make the move a [`KanbanBoard`] asked for.
+pub fn apply_move(columns: &mut [KanbanColumn], mv: &KanbanMove) {
+    if mv.before.as_ref() == Some(&mv.card) || !columns.iter().any(|c| c.id == mv.column) {
+        return;
+    }
+    let mut card = None;
+    for column in columns.iter_mut() {
+        if let Some(at) = column.cards.iter().position(|c| c.id == mv.card) {
+            card = Some(column.cards.remove(at));
+            break;
+        }
+    }
+    let (Some(card), Some(column)) = (card, columns.iter_mut().find(|c| c.id == mv.column)) else {
+        return;
+    };
+    let at = mv
+        .before
+        .as_ref()
+        .and_then(|b| column.cards.iter().position(|c| &c.id == b))
+        .unwrap_or(column.cards.len());
+    column.cards.insert(at, card);
+}
+
+#[derive(Clone)]
+struct CardDrag {
+    board: ElementId,
+    card: SharedString,
+    title: SharedString,
+}
+
+/// What follows the pointer while something is dragged.
+fn ghost(title: SharedString, cx: &App) -> gpui::Div {
+    let t = cx.theme();
+    div()
+        .px_3()
+        .py_2()
+        .w(px(200.0))
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.accent)
+        .bg(t.surface_raised)
+        .text_color(t.fg)
+        .text_size(px(13.0))
+        .shadow(t.shadow_lg())
+        .child(title)
+}
+
+impl Render for CardDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ghost(self.title.clone(), cx)
+    }
+}
+
+/// Columns of cards that can be dragged between them. The caller owns the columns.
+#[derive(IntoElement)]
+pub struct KanbanBoard {
+    id: ElementId,
+    columns: Vec<KanbanColumn>,
+    on_move: Option<ValueHandler<KanbanMove>>,
+}
+
+impl KanbanBoard {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        KanbanBoard {
+            id: id.into(),
+            columns: Vec::new(),
+            on_move: None,
+        }
+    }
+
+    pub fn columns(mut self, columns: impl IntoIterator<Item = KanbanColumn>) -> Self {
+        self.columns.extend(columns);
+        self
+    }
+
+    pub fn on_move(mut self, f: impl Fn(&KanbanMove, &mut Window, &mut App) + 'static) -> Self {
+        self.on_move = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for KanbanBoard {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let board = self.id;
+        let on_move = self.on_move;
+        let drop_to = |column: SharedString, before: Option<SharedString>| {
+            let on_move = on_move.clone();
+            let board = board.clone();
+            move |drag: &CardDrag, window: &mut Window, cx: &mut App| {
+                if drag.board != board {
+                    return;
+                }
+                if let Some(f) = &on_move {
+                    let mv = KanbanMove {
+                        card: drag.card.clone(),
+                        column: column.clone(),
+                        before: before.clone(),
+                    };
+                    f(&mv, window, cx);
+                }
+            }
+        };
+
+        let mut row = div()
+            .id(board.clone())
+            .flex()
+            .items_start()
+            .gap_3()
+            .w_full()
+            .overflow_x_scroll();
+        for column in self.columns {
+            let column_id = column.id.clone();
+            let count = column.cards.len();
+            let mut list = div()
+                .id(sub_id(&board, format!("col-{column_id}")))
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_2()
+                .p_2()
+                .w(px(220.0))
+                .min_h(px(120.0))
+                .rounded(px(t.radius + 2.0))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.surface_sunken)
+                .drag_over::<CardDrag>({
+                    let (tint, edge) = (t.soft(Tone::Accent), t.accent);
+                    move |s, _, _, _| s.bg(tint).border_color(edge)
+                })
+                .on_drop::<CardDrag>(drop_to(column_id.clone(), None))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .px_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(column.title)
+                        .child(div().text_color(t.fg_subtle).child(count.to_string())),
+                );
+            for card in column.cards {
+                let drag = CardDrag {
+                    board: board.clone(),
+                    card: card.id.clone(),
+                    title: card.title.clone(),
+                };
+                let item = div()
+                    .id(sub_id(&board, format!("card-{}", card.id)))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(t.radius))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface)
+                    .cursor_grab()
+                    .hover(|s| s.border_color(t.border_strong).shadow(t.shadow_md()))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(card.title))
+                    .when_some(card.description, |d, text| {
+                        d.child(div().text_size(px(12.0)).text_color(t.fg_muted).child(text))
+                    })
+                    .when_some(card.tag, |d, (text, tone)| {
+                        d.child(div().flex().child(Badge::new(text).tone(tone)))
+                    })
+                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    .drag_over::<CardDrag>({
+                        let edge = t.accent;
+                        move |s, _, _, _| s.border_t(px(3.0)).border_color(edge)
+                    })
+                    .on_drop::<CardDrag>(drop_to(column_id.clone(), Some(card.id.clone())));
+                // Keyed by column as well, so a card settles in when it changes column.
+                list = list.child(item.with_animation(
+                    sub_id(&board, format!("land-{column_id}-{}", card.id)),
+                    motion::once(300),
+                    |d, v| d.opacity(0.3 + 0.7 * v).top(px(-8.0 * (1.0 - v))),
+                ));
+            }
+            row = row.child(list);
+        }
+        row
+    }
+}
+
+// ---------------------------------------------------------------- SortableList
+
+#[derive(Clone)]
+pub struct SortableItem {
+    pub key: SharedString,
+    pub label: SharedString,
+    pub detail: Option<SharedString>,
+    pub icon: Option<SharedString>,
+}
+
+impl SortableItem {
+    pub fn new(key: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        SortableItem {
+            key: key.into(),
+            label: label.into(),
+            detail: None,
+            icon: None,
+        }
+    }
+
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+}
+
+/// Move one entry of a list to another place.
+pub fn move_item<T>(list: &mut Vec<T>, from: usize, to: usize) {
+    if from < list.len() && to < list.len() {
+        let item = list.remove(from);
+        list.insert(to, item);
+    }
+}
+
+#[derive(Clone)]
+struct SortDrag {
+    list: ElementId,
+    key: SharedString,
+    label: SharedString,
+}
+
+impl Render for SortDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ghost(self.label.clone(), cx)
+    }
+}
+
+struct SortState {
+    dragging: Option<SharedString>,
+    /// Counts renders, so only one move is asked for between two of them.
+    frame: u64,
+    asked: u64,
+}
+
+/// Rows reordered by dragging; the others glide out of the way. The caller owns the order.
+#[derive(IntoElement)]
+pub struct SortableList {
+    id: ElementId,
+    items: Vec<SortableItem>,
+    row_height: f32,
+    on_reorder: Option<ValueHandler<(usize, usize)>>,
+}
+
+impl SortableList {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        SortableList {
+            id: id.into(),
+            items: Vec::new(),
+            row_height: 46.0,
+            on_reorder: None,
+        }
+    }
+
+    pub fn items(mut self, items: impl IntoIterator<Item = SortableItem>) -> Self {
+        self.items.extend(items);
+        self
+    }
+
+    pub fn row_height(mut self, height: f32) -> Self {
+        self.row_height = height;
+        self
+    }
+
+    /// Called with `(from, to)`; see [`move_item`].
+    pub fn on_reorder(mut self, f: impl Fn(&(usize, usize), &mut Window, &mut App) + 'static) -> Self {
+        self.on_reorder = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for SortableList {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let state = keyed(sub_id(&self.id, "sort"), window, cx, || SortState {
+            dragging: None,
+            frame: 0,
+            asked: 0,
+        });
+        let frame = state.update(cx, |s, _| {
+            s.frame += 1;
+            s.frame
+        });
+        let dragging = state.read(cx).dragging.clone().filter(|_| cx.has_active_drag());
+        let count = self.items.len();
+        let height = self.row_height;
+        let step = height + 8.0;
+        let keys: Vec<SharedString> = self.items.iter().map(|i| i.key.clone()).collect();
+        let list_id = self.id.clone();
+        let on_reorder = self.on_reorder;
+        let move_state = state.clone();
+
+        let mut list = div().relative().flex_none().w_full().h(px(step * count as f32));
+        for (ix, item) in self.items.into_iter().enumerate() {
+            let held = dragging.as_ref() == Some(&item.key);
+            let drag = SortDrag {
+                list: self.id.clone(),
+                key: item.key.clone(),
+                label: item.label.clone(),
+            };
+            let state = state.clone();
+            let row = div()
+                .id(sub_id(&self.id, format!("row-{}", item.key)))
+                .flex()
+                .items_center()
+                .gap_3()
+                .h(px(height))
+                .px_3()
+                .rounded(px(t.radius))
+                .border_1()
+                .border_color(if held { t.accent } else { t.border })
+                .bg(t.surface)
+                .cursor_grab()
+                .when(held, |d| d.opacity(0.45))
+                .hover(|s| s.bg(t.surface_raised))
+                .child(Icon::new("grip-vertical").size(14.0).color(t.fg_subtle))
+                .when_some(item.icon, |d, name| {
+                    d.child(Icon::new(name).size(15.0).color(t.accent))
+                })
+                .child(div().flex_1().min_w_0().truncate().child(item.label))
+                .when_some(item.detail, |d, detail| {
+                    d.child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(detail))
+                })
+                .on_drag(drag, move |drag, _, _, cx| {
+                    let key = drag.key.clone();
+                    update(&state, cx, |s| s.dragging = Some(key));
+                    cx.new(|_| drag.clone())
+                });
+            list = list.child(div().absolute().left_0().w_full().child(row).with_spring(
+                sub_id(&self.id, format!("slot-{}", item.key)),
+                motion::spring(motion::SMOOTH, ix as f32 * step),
+                |d, v| d.top(px(v)),
+            ));
+        }
+        list.on_drag_move::<SortDrag>(move |e: &DragMoveEvent<SortDrag>, window, cx| {
+            let drag = e.drag(cx);
+            if drag.list != list_id || count == 0 {
+                return;
+            }
+            let Some(from) = keys.iter().position(|k| *k == drag.key) else {
+                return;
+            };
+            let y = e.event.position.y.as_f32() - e.bounds.origin.y.as_f32();
+            let to = ((y / step).max(0.0) as usize).min(count - 1);
+            if from == to || move_state.read(cx).asked == frame {
+                return;
+            }
+            move_state.update(cx, |s, _| s.asked = frame);
+            if let Some(f) = &on_reorder {
+                f(&(from, to), window, cx);
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------- SwipeRow
+
+/// A button hidden behind a [`SwipeRow`].
+pub struct SwipeAction {
+    icon: SharedString,
+    label: SharedString,
+    tone: Tone,
+    on_click: Handler,
+}
+
+impl SwipeAction {
+    pub fn new(
+        icon: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        SwipeAction {
+            icon: icon.into(),
+            label: label.into(),
+            tone: Tone::Accent,
+            on_click: Rc::new(on_click),
+        }
+    }
+
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+}
+
+#[derive(Default)]
+struct SwipeState {
+    offset: f32,
+    /// Pointer x and offset when the drag began.
+    start: Option<(f32, f32)>,
+}
+
+/// Drag a row to the left to reveal its actions.
+#[derive(IntoElement)]
+pub struct SwipeRow {
+    id: ElementId,
+    actions: Vec<SwipeAction>,
+    children: Vec<AnyElement>,
+}
+
+impl SwipeRow {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        SwipeRow {
+            id: id.into(),
+            actions: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    pub fn action(mut self, action: SwipeAction) -> Self {
+        self.actions.push(action);
+        self
+    }
+}
+
+impl ParentElement for SwipeRow {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for SwipeRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        const ACTION: f32 = 72.0;
+        let t = cx.theme().clone();
+        let state = keyed(sub_id(&self.id, "swipe"), window, cx, SwipeState::default);
+        let offset = state.read(cx).offset;
+        let reveal = ACTION * self.actions.len() as f32;
+
+        let mut behind = div().absolute().top_0().right_0().h_full().flex().justify_end();
+        for (ix, action) in self.actions.into_iter().enumerate() {
+            let state = state.clone();
+            let click = action.on_click;
+            behind = behind.child(
+                div()
+                    .id(sub_id(&self.id, format!("action-{ix}")))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .w(px(ACTION))
+                    .h_full()
+                    .cursor_pointer()
+                    .bg(t.tone(action.tone))
+                    .text_color(t.accent_fg)
+                    .text_size(px(11.0))
+                    .hover(|s| s.opacity(0.85))
+                    .child(Icon::new(action.icon).size(16.0).color(t.accent_fg))
+                    .child(action.label)
+                    .on_click(move |_, window, cx| {
+                        update(&state, cx, |s| s.offset = 0.0);
+                        click(window, cx);
+                    }),
+            );
+        }
+
+        let release = move |state: &Entity<SwipeState>, cx: &mut App| {
+            if state.read(cx).start.is_some() {
+                update(state, cx, |s| {
+                    s.start = None;
+                    s.offset = if s.offset < -reveal / 2.0 { -reveal } else { 0.0 };
+                });
+            }
+        };
+        let (down, moving, up, up_out) = (state.clone(), state.clone(), state.clone(), state);
+        let front = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .min_h(px(52.0))
+            .bg(t.surface)
+            .cursor_grab()
+            .occlude()
+            .children(self.children)
+            .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                let x = e.position.x.as_f32();
+                update(&down, cx, |s| s.start = Some((x, s.offset)));
+            })
+            .on_mouse_move(move |e, _, cx| {
+                let Some((from, base)) = moving.read(cx).start else {
+                    return;
+                };
+                if e.pressed_button != Some(MouseButton::Left) {
+                    release(&moving, cx);
+                    return;
+                }
+                let next = (base + e.position.x.as_f32() - from).clamp(-reveal - 24.0, 0.0);
+                update(&moving, cx, |s| s.offset = next);
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| release(&up, cx))
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| release(&up_out, cx));
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .child(behind)
+            .child(front.with_spring(
+                sub_id(&self.id, "slide"),
+                motion::spring(motion::SNAPPY, offset),
+                |d, v| d.left(px(v)),
+            ))
+    }
+}

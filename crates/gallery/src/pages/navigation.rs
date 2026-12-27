@@ -1,0 +1,294 @@
+use glint::{
+    components::{navigation::*, overlays::MenuItem},
+    prelude::*,
+    state::{keyed, update},
+};
+use gpui::ScrollHandle;
+
+use crate::demo::{Demo, column, demo, label, row};
+
+pub fn demos() -> Vec<Demo> {
+    vec![
+        demo("Tabs", "A marker that slides: underline or pill", tabs),
+        demo("Breadcrumbs", "Long paths fold into a menu", breadcrumbs),
+        demo("Pagination", "A pill that follows the current page", pagination),
+        demo("Steps", "The line fills as you move on", steps),
+        demo("Sidebar", "Narrows to icons; the highlight glides", sidebar),
+        demo("Navbar", "Brand, links and actions", navbar),
+        demo("FloatingDock", "Icons swell under the pointer", dock),
+        demo("Menubar", "Point along the bar to switch menus", menubar),
+        demo("TableOfContents", "A bar beside the current heading", contents),
+        demo("BottomNav", "The tab bar of a phone screen", bottom_nav),
+        demo("Burger", "Lines that turn into a cross", burger),
+        demo("BackToTop", "Scroll the list, then ride back up", back_to_top),
+    ]
+}
+
+/// A remembered index and the handler that changes it.
+fn index(
+    key: &'static str,
+    start: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> (usize, impl Fn(&usize, &mut Window, &mut App) + 'static + use<>) {
+    let state = keyed(key, window, cx, move || start);
+    let value = *state.read(cx);
+    (value, move |v: &usize, _: &mut Window, cx: &mut App| {
+        let v = *v;
+        update(&state, cx, |s| *s = v)
+    })
+}
+
+fn tabs(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (line, set_line) = index("line", 0, window, cx);
+    let (pill, set_pill) = index("pill", 1, window, cx);
+    column()
+        .child(
+            Tabs::new("underline")
+                .tab(Tab::new("Overview").icon("house"))
+                .tab(Tab::new("Activity").badge("12"))
+                .tab("Settings")
+                .selected(line)
+                .on_change(set_line),
+        )
+        .child(motion::enter(
+            ("panel", line),
+            (0.0, 8.0),
+            motion::BASE,
+            div().child(["The overview panel.", "Twelve new events.", "Your settings."][line.min(2)]),
+        ))
+        .child(
+            Tabs::new("pills")
+                .variant(TabsVariant::Pill)
+                .tab("Day")
+                .tab("Week")
+                .tab("Month")
+                .tab("Year")
+                .selected(pill)
+                .on_change(set_pill),
+        )
+        .into_any_element()
+}
+
+fn breadcrumbs(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (picked, set) = index("picked", 5, window, cx);
+    let names = ["Home", "Projects", "Glint", "Crates", "Components", "Navigation"];
+    let mut crumbs = Breadcrumbs::new("crumbs").max(4).on_select(set);
+    for name in names.into_iter().take(picked + 1) {
+        crumbs = crumbs.item(name);
+    }
+    let reset = keyed("picked", window, cx, || 5usize);
+    column()
+        .child(crumbs)
+        .child(
+            div()
+                .id("reset")
+                .cursor_pointer()
+                .child(label("Show the full path again", cx))
+                .on_click(move |_, _, cx| update(&reset, cx, |s| *s = 5)),
+        )
+        .into_any_element()
+}
+
+fn pagination(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (page, set) = index("page", 1, window, cx);
+    Pagination::new("pages")
+        .page(page)
+        .total(20)
+        .on_change(set)
+        .into_any_element()
+}
+
+fn steps(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 1, window, cx);
+    let (down, set_down) = index("down", 2, window, cx);
+    column()
+        .gap(px(24.0))
+        .child(
+            Steps::new("across")
+                .step_with("Account", "Your details")
+                .step_with("Shop", "Name and logo")
+                .step_with("Payment", "How you are paid")
+                .step("Done")
+                .current(at)
+                .on_change(set),
+        )
+        .child(
+            Steps::new("down")
+                .vertical()
+                .step_with("Ordered", "Monday")
+                .step_with("Printed", "Tuesday")
+                .step_with("Shipped", "Today")
+                .step("Delivered")
+                .current(down)
+                .on_change(set_down),
+        )
+        .into_any_element()
+}
+
+fn sidebar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 0, window, cx);
+    let folded = keyed("folded", window, cx, || false);
+    let collapsed = *folded.read(cx);
+    let t = cx.theme().clone();
+    div()
+        .h(px(380.0))
+        .flex()
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .overflow_hidden()
+        .child(
+            Sidebar::new("side")
+                .title("Workspace")
+                .item(NavItem::new("house", "Home").section("MAIN"))
+                .item(NavItem::new("inbox", "Inbox").badge("4"))
+                .item(NavItem::new("calendar", "Calendar"))
+                .item(NavItem::new("folder", "Projects").section("LIBRARY"))
+                .item(NavItem::new("image", "Media"))
+                .item(NavItem::new("settings", "Settings"))
+                .selected(at)
+                .collapsed(collapsed)
+                .on_select(set)
+                .on_toggle(move |v, _, cx| {
+                    let v = *v;
+                    update(&folded, cx, |s| *s = v)
+                }),
+        )
+        .child(div().flex_1().p_4().text_color(t.fg_muted).child("Page content"))
+        .into_any_element()
+}
+
+fn navbar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 0, window, cx);
+    Navbar::new("top")
+        .brand("Glint")
+        .link("Components")
+        .link("Themes")
+        .link("Docs")
+        .selected(at)
+        .on_change(set)
+        .child(Icon::new("search"))
+        .child(Icon::new("bell"))
+        .into_any_element()
+}
+
+fn dock(_: &mut Window, _: &mut App) -> AnyElement {
+    row()
+        .justify_center()
+        .pt(px(16.0))
+        .child(
+            FloatingDock::new("dock")
+                .item("house", "Home")
+                .item("search", "Search")
+                .item("mail", "Mail")
+                .item("calendar", "Calendar")
+                .item("image", "Photos")
+                .item("terminal", "Terminal")
+                .item("settings", "Settings"),
+        )
+        .into_any_element()
+}
+
+fn menubar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let chosen = keyed("chosen", window, cx, || SharedString::from("Nothing yet"));
+    let item = |name: &'static str, keys: &'static str| {
+        let chosen = chosen.clone();
+        MenuItem::new(name)
+            .shortcut(keys)
+            .on_select(move |_, cx| update(&chosen, cx, |s| *s = name.into()))
+    };
+    let text = chosen.read(cx).clone();
+    column()
+        .child(
+            Menubar::new("bar")
+                .menu(
+                    "File",
+                    vec![
+                        item("New", "Ctrl N"),
+                        item("Open", "Ctrl O"),
+                        MenuItem::separator(),
+                        MenuItem::new("Recent").submenu(vec![item("Board one", ""), item("Board two", "")]),
+                        item("Quit", "Alt F4"),
+                    ],
+                )
+                .menu("Edit", vec![item("Undo", "Ctrl Z"), item("Redo", "Ctrl Y")])
+                .menu(
+                    "View",
+                    vec![item("Zoom in", "Ctrl +"), item("Zoom out", "Ctrl -")],
+                ),
+        )
+        .child(label(format!("Last chosen: {text}"), cx))
+        .into_any_element()
+}
+
+fn contents(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 0, window, cx);
+    TableOfContents::new("toc")
+        .entry("Introduction", 0)
+        .entry("Installation", 0)
+        .entry("Cargo features", 1)
+        .entry("Theming", 0)
+        .entry("Accent colours", 1)
+        .entry("Motion", 0)
+        .active(at)
+        .on_select(set)
+        .into_any_element()
+}
+
+fn bottom_nav(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 0, window, cx);
+    let t = cx.theme().clone();
+    div()
+        .w(px(340.0))
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .child(
+            BottomNav::new("phone")
+                .item(NavItem::new("house", "Home"))
+                .item(NavItem::new("search", "Search"))
+                .item(NavItem::new("bell", "Alerts").badge("3"))
+                .item(NavItem::new("user", "Me"))
+                .selected(at)
+                .on_change(set),
+        )
+        .into_any_element()
+}
+
+fn burger(window: &mut Window, cx: &mut App) -> AnyElement {
+    let open = keyed("open", window, cx, || false);
+    let value = *open.read(cx);
+    row()
+        .child(Burger::new("burger").open(value).on_toggle(move |v, _, cx| {
+            let v = *v;
+            update(&open, cx, |s| *s = v)
+        }))
+        .child(label(if value { "Open" } else { "Closed" }, cx))
+        .into_any_element()
+}
+
+fn back_to_top(window: &mut Window, cx: &mut App) -> AnyElement {
+    let scroll = keyed("scroll", window, cx, ScrollHandle::new).read(cx).clone();
+    let t = cx.theme().clone();
+    let mut list = div()
+        .id("list")
+        .h(px(220.0))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .overflow_y_scroll()
+        .track_scroll(&scroll);
+    for n in 1..=40 {
+        list = list.child(div().flex_none().child(format!("Row {n}")));
+    }
+    div()
+        .relative()
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .child(list)
+        .child(BackToTop::new("top", &scroll).threshold(80.0))
+        .into_any_element()
+}

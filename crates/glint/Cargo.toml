@@ -1,0 +1,12 @@
+[package]
+name = "glint"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+smallvec.workspace = true

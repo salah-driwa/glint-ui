@@ -1,0 +1,12 @@
+[package]
+name = "gallery"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+glint.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-kit.workspace = true

@@ -1,0 +1,1763 @@
+//! Cards, panels, grids, scrolling, splitting and the things that open and close.
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{AnimationExt as _, BoxShadow, ClickEvent, DragMoveEvent, Render, ScrollHandle, prelude::*};
+
+use crate::components::button::{Button, ButtonVariant, Size};
+use crate::prelude::*;
+use crate::presence::presence;
+use crate::state::{keyed, sub_id, update};
+
+type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// Shadows drawn at a fraction of their strength.
+fn faded(shadows: Vec<BoxShadow>, v: f32) -> Vec<BoxShadow> {
+    shadows
+        .into_iter()
+        .map(|mut s| {
+            s.color = s.color.opacity(v.clamp(0.0, 1.0));
+            s
+        })
+        .collect()
+}
+
+/// Stands in for the cursor while a handle is dragged; draws nothing.
+#[derive(Clone)]
+struct HandleDrag(ElementId);
+
+impl Render for HandleDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+// ---------------------------------------------------------------- Card
+
+/// A surface for one thing. `.hoverable()` lifts it under the pointer.
+#[derive(IntoElement)]
+pub struct Card {
+    id: ElementId,
+    title: Option<SharedString>,
+    subtitle: Option<SharedString>,
+    action: Option<AnyElement>,
+    footer: Option<AnyElement>,
+    width: Option<f32>,
+    hoverable: bool,
+    on_click: Option<Click>,
+    children: Vec<AnyElement>,
+}
+
+impl Card {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Card {
+            id: id.into(),
+            title: None,
+            subtitle: None,
+            action: None,
+            footer: None,
+            width: None,
+            hoverable: false,
+            on_click: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// Something in the top right corner.
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.action = Some(action.into_any_element());
+        self
+    }
+
+    pub fn footer(mut self, footer: impl IntoElement) -> Self {
+        self.footer = Some(footer.into_any_element());
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn hoverable(mut self) -> Self {
+        self.hoverable = true;
+        self
+    }
+
+    /// Also makes the card hoverable.
+    pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(f));
+        self.hoverable = true;
+        self
+    }
+}
+
+impl ParentElement for Card {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Card {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let hovered = keyed(sub_id(&self.id, "hover"), window, cx, || false);
+        let hover = self.hoverable && *hovered.read(cx);
+        let has_head = self.title.is_some() || self.action.is_some();
+
+        let head = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .when_some(self.title, |d, title| {
+                        d.child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                    })
+                    .when_some(self.subtitle, |d, sub| {
+                        d.child(div().text_size(px(12.0)).text_color(t.fg_muted).child(sub))
+                    }),
+            )
+            .when_some(self.action, |d, action| d.child(action));
+
+        let card = div()
+            .id(self.id.clone())
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_3()
+            .p_4()
+            .when_some(self.width, |d, w| d.w(px(w)))
+            .rounded(px(t.radius + 4.0))
+            .border_1()
+            .bg(t.surface)
+            .when(has_head, |d| d.child(head))
+            .children(self.children)
+            .when_some(self.footer, |d, footer| {
+                d.child(div().pt_3().border_t_1().border_color(t.border).child(footer))
+            })
+            .on_hover(move |over, _, cx| {
+                let over = *over;
+                update(&hovered, cx, |h| *h = over);
+            })
+            .when_some(self.on_click, |d, click| {
+                d.cursor_pointer()
+                    .on_click(move |event, window, cx| click(event, window, cx))
+            });
+
+        let rest = t.border;
+        let over = motion::mix(t.border, t.accent, 0.55);
+        let lift = t.shadow_lg();
+        let base = t.shadow_sm();
+        card.with_spring(
+            sub_id(&self.id, "lift"),
+            motion::spring(motion::SMOOTH, if hover { 1.0 } else { 0.0 }),
+            move |card, v| {
+                let v = v.clamp(0.0, 1.0);
+                card.top(px(-3.0 * v))
+                    .border_color(motion::mix(rest, over, v))
+                    .shadow(if v > 0.01 { faded(lift, v) } else { base })
+            },
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Panel
+
+/// A titled block with a header bar, optionally foldable.
+#[derive(IntoElement)]
+pub struct Panel {
+    id: ElementId,
+    title: SharedString,
+    icon: Option<SharedString>,
+    action: Option<AnyElement>,
+    collapsible: bool,
+    children: Vec<AnyElement>,
+}
+
+impl Panel {
+    pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Self {
+        Panel {
+            id: id.into(),
+            title: title.into(),
+            icon: None,
+            action: None,
+            collapsible: false,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.action = Some(action.into_any_element());
+        self
+    }
+
+    pub fn collapsible(mut self) -> Self {
+        self.collapsible = true;
+        self
+    }
+}
+
+impl ParentElement for Panel {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Panel {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let folded = keyed(sub_id(&self.id, "folded"), window, cx, || false);
+        let open = !*folded.read(cx);
+        let collapsible = self.collapsible;
+        let body = div().flex().flex_col().gap_3().p_4().children(self.children);
+
+        let head = div()
+            .id(sub_id(&self.id, "head"))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .bg(t.surface_raised)
+            .when_some(self.icon, |d, name| {
+                d.child(Icon::new(name).size(15.0).color(t.accent))
+            })
+            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(self.title))
+            .when_some(self.action, |d, action| d.child(action))
+            .when(collapsible, |d| {
+                d.cursor_pointer()
+                    .child(div().with_spring(
+                        sub_id(&self.id, "chevron"),
+                        motion::spring(motion::SNAPPY, if open { 0.0 } else { -0.25 }),
+                        |d, v| d.child(Icon::new("chevron-down").size(15.0).rotate(v)),
+                    ))
+                    .on_click(move |_, _, cx| update(&folded, cx, |f| *f = !*f))
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface)
+            .child(head)
+            .child(if collapsible {
+                Collapsible::new(sub_id(&self.id, "body"))
+                    .open(open)
+                    .child(body)
+                    .into_any_element()
+            } else {
+                body.into_any_element()
+            })
+    }
+}
+
+// ---------------------------------------------------------------- Stack and Grid
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StackAlign {
+    #[default]
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+/// Children in one direction with even gaps.
+#[derive(IntoElement)]
+pub struct Stack {
+    horizontal: bool,
+    gap: f32,
+    align: StackAlign,
+    between: bool,
+    wrap: bool,
+    children: Vec<AnyElement>,
+}
+
+impl Stack {
+    pub fn vertical() -> Self {
+        Stack {
+            horizontal: false,
+            gap: 12.0,
+            align: StackAlign::Stretch,
+            between: false,
+            wrap: false,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn horizontal() -> Self {
+        Stack {
+            horizontal: true,
+            align: StackAlign::Center,
+            ..Stack::vertical()
+        }
+    }
+
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    pub fn align(mut self, align: StackAlign) -> Self {
+        self.align = align;
+        self
+    }
+
+    /// Push the children to both ends.
+    pub fn between(mut self) -> Self {
+        self.between = true;
+        self
+    }
+
+    pub fn wrap(mut self) -> Self {
+        self.wrap = true;
+        self
+    }
+}
+
+impl ParentElement for Stack {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Stack {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let horizontal = self.horizontal;
+        div()
+            .flex()
+            .map(|d| if horizontal { d.flex_row() } else { d.flex_col() })
+            .gap(px(self.gap))
+            .map(|d| match self.align {
+                StackAlign::Stretch => d,
+                StackAlign::Start => d.items_start(),
+                StackAlign::Center => d.items_center(),
+                StackAlign::End => d.items_end(),
+            })
+            .when(self.between, |d| d.justify_between())
+            .when(self.wrap, |d| d.flex_wrap())
+            .children(self.children)
+    }
+}
+
+/// Equal columns.
+#[derive(IntoElement)]
+pub struct Grid {
+    cols: u16,
+    gap: f32,
+    children: Vec<AnyElement>,
+}
+
+impl Grid {
+    pub fn new(cols: u16) -> Self {
+        Grid {
+            cols: cols.max(1),
+            gap: 12.0,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+}
+
+impl ParentElement for Grid {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Grid {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div()
+            .grid()
+            .grid_cols(self.cols)
+            .gap(px(self.gap))
+            .w_full()
+            .children(self.children)
+    }
+}
+
+// ---------------------------------------------------------------- BentoGrid
+
+/// One tile of a [`BentoGrid`].
+pub struct BentoCell {
+    title: SharedString,
+    description: Option<SharedString>,
+    icon: Option<SharedString>,
+    cols: u16,
+    rows: u16,
+    content: Option<AnyElement>,
+}
+
+impl BentoCell {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        BentoCell {
+            title: title.into(),
+            description: None,
+            icon: None,
+            cols: 1,
+            rows: 1,
+            content: None,
+        }
+    }
+
+    pub fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = Some(text.into());
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn span(mut self, cols: u16, rows: u16) -> Self {
+        self.cols = cols.max(1);
+        self.rows = rows.max(1);
+        self
+    }
+
+    pub fn content(mut self, content: impl IntoElement) -> Self {
+        self.content = Some(content.into_any_element());
+        self
+    }
+}
+
+/// Feature tiles of mixed sizes that light up under the pointer.
+#[derive(IntoElement)]
+pub struct BentoGrid {
+    id: ElementId,
+    cols: u16,
+    row_height: f32,
+    cells: Vec<BentoCell>,
+}
+
+impl BentoGrid {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        BentoGrid {
+            id: id.into(),
+            cols: 3,
+            row_height: 130.0,
+            cells: Vec::new(),
+        }
+    }
+
+    pub fn cols(mut self, cols: u16) -> Self {
+        self.cols = cols.max(1);
+        self
+    }
+
+    pub fn row_height(mut self, height: f32) -> Self {
+        self.row_height = height;
+        self
+    }
+
+    pub fn cell(mut self, cell: BentoCell) -> Self {
+        self.cells.push(cell);
+        self
+    }
+}
+
+impl RenderOnce for BentoGrid {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        const GAP: f32 = 12.0;
+        let mut grid = div().grid().grid_cols(self.cols).gap(px(GAP)).w_full();
+        for (ix, cell) in self.cells.into_iter().enumerate() {
+            let id = sub_id(&self.id, format!("cell-{ix}"));
+            let hovered = keyed(sub_id(&id, "hover"), window, cx, || false);
+            let hover = *hovered.read(cx);
+            let cols = cell.cols.min(self.cols);
+            let height = self.row_height * cell.rows as f32 + GAP * (cell.rows as f32 - 1.0);
+            let tile = div()
+                .id(id.clone())
+                .relative()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .gap_1()
+                .p_4()
+                .col_span(cols)
+                .row_span(cell.rows)
+                .h(px(height))
+                .min_w_0()
+                .overflow_hidden()
+                .rounded(px(t.radius + 6.0))
+                .border_1()
+                .when_some(cell.content, |d, content| {
+                    d.child(div().flex_1().min_h_0().overflow_hidden().child(content))
+                })
+                .when_some(cell.icon, |d, name| {
+                    d.child(Icon::new(name).size(22.0).color(t.accent))
+                })
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(cell.title))
+                .when_some(cell.description, |d, text| {
+                    d.child(div().text_size(px(12.0)).text_color(t.fg_muted).child(text))
+                })
+                .on_hover(move |over, _, cx| {
+                    let over = *over;
+                    update(&hovered, cx, |h| *h = over);
+                });
+            let (surface, raised) = (t.surface, t.surface_raised);
+            let (border, accent) = (t.border, t.accent);
+            let glow = t.glow(t.accent, 0.7);
+            grid = grid.child(tile.with_spring(
+                sub_id(&id, "glow"),
+                motion::spring(motion::SMOOTH, if hover { 1.0 } else { 0.0 }),
+                move |tile, v| {
+                    let v = v.clamp(0.0, 1.0);
+                    tile.bg(linear_gradient(
+                        160.0,
+                        linear_color_stop(surface, 0.0),
+                        linear_color_stop(motion::mix(surface, raised, v), 1.0),
+                    ))
+                    .border_color(motion::mix(border, accent, v * 0.7))
+                    .top(px(-2.0 * v))
+                    .when(v > 0.01, |d| d.shadow(faded(glow, v)))
+                },
+            ));
+        }
+        grid
+    }
+}
+
+// ---------------------------------------------------------------- Masonry
+
+/// Columns of unequal blocks, each new one going to the shortest column.
+#[derive(IntoElement)]
+pub struct Masonry {
+    cols: usize,
+    gap: f32,
+    items: Vec<(f32, AnyElement)>,
+}
+
+impl Masonry {
+    pub fn new(cols: usize) -> Self {
+        Masonry {
+            cols: cols.max(1),
+            gap: 12.0,
+            items: Vec::new(),
+        }
+    }
+
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    /// `height` is the expected height, used only to balance the columns.
+    pub fn item(mut self, height: f32, element: impl IntoElement) -> Self {
+        self.items.push((height, element.into_any_element()));
+        self
+    }
+}
+
+impl RenderOnce for Masonry {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut columns: Vec<(f32, Vec<AnyElement>)> = (0..self.cols).map(|_| (0.0, Vec::new())).collect();
+        for (height, element) in self.items {
+            let mut shortest = 0;
+            for ix in 1..columns.len() {
+                if columns[ix].0 < columns[shortest].0 {
+                    shortest = ix;
+                }
+            }
+            columns[shortest].0 += height + self.gap;
+            columns[shortest].1.push(element);
+        }
+        let gap = self.gap;
+        div()
+            .flex()
+            .items_start()
+            .w_full()
+            .gap(px(gap))
+            .children(columns.into_iter().map(|(_, items)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(gap))
+                    .children(items)
+            }))
+    }
+}
+
+// ---------------------------------------------------------------- Divider
+
+/// A hairline, optionally with a word in the middle.
+#[derive(IntoElement)]
+pub struct Divider {
+    vertical: bool,
+    dashed: bool,
+    fade: bool,
+    label: Option<SharedString>,
+}
+
+impl Divider {
+    pub fn horizontal() -> Self {
+        Divider {
+            vertical: false,
+            dashed: false,
+            fade: false,
+            label: None,
+        }
+    }
+
+    pub fn vertical() -> Self {
+        Divider {
+            vertical: true,
+            ..Divider::horizontal()
+        }
+    }
+
+    pub fn dashed(mut self) -> Self {
+        self.dashed = true;
+        self
+    }
+
+    /// Fades out toward the ends.
+    pub fn fade(mut self) -> Self {
+        self.fade = true;
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+}
+
+impl RenderOnce for Divider {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        if self.vertical {
+            return div()
+                .flex_none()
+                .h_full()
+                .min_h(px(16.0))
+                .border_l_1()
+                .when(self.dashed, |d| d.border_dashed())
+                .border_color(t.border_strong)
+                .into_any_element();
+        }
+        let (fade, dashed, color) = (self.fade, self.dashed, t.border_strong);
+        let line = move |from: f32, to: f32| {
+            let d = div().flex_1();
+            if fade {
+                d.h(px(1.0)).bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(color.opacity(from), 0.0),
+                    linear_color_stop(color.opacity(to), 1.0),
+                ))
+            } else {
+                d.border_t_1()
+                    .when(dashed, |d| d.border_dashed())
+                    .border_color(color)
+            }
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .child(line(0.0, 1.0))
+            .when_some(self.label, |d, label| {
+                d.child(
+                    div()
+                        .px_3()
+                        .text_size(px(11.0))
+                        .text_color(t.fg_subtle)
+                        .child(label),
+                )
+            })
+            .child(line(1.0, 0.0))
+            .into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------- AspectRatio
+
+/// A box whose height follows its width. `ratio` is width over height.
+#[derive(IntoElement)]
+pub struct AspectRatio {
+    ratio: f32,
+    children: Vec<AnyElement>,
+}
+
+impl AspectRatio {
+    pub fn new(ratio: f32) -> Self {
+        AspectRatio {
+            ratio: ratio.max(0.01),
+            children: Vec::new(),
+        }
+    }
+}
+
+impl ParentElement for AspectRatio {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for AspectRatio {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div()
+            .relative()
+            .w_full()
+            .aspect_ratio(self.ratio)
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .children(self.children),
+            )
+    }
+}
+
+// ---------------------------------------------------------------- Collapsible
+
+/// Records the natural height of its single child.
+fn measure(store: &Entity<f32>, child: impl IntoElement) -> gpui::Div {
+    let store = store.clone();
+    div()
+        .flex_none()
+        .w_full()
+        .on_children_prepainted(move |bounds, window, cx| {
+            let Some(first) = bounds.first() else {
+                return;
+            };
+            let height = first.size.height.as_f32();
+            if (*store.read(cx) - height).abs() > 0.5 {
+                let store = store.clone();
+                window.on_next_frame(move |_, cx| update(&store, cx, |h| *h = height));
+            }
+        })
+        .child(child)
+}
+
+/// Content that unfolds smoothly to its own height when `open` turns on.
+#[derive(IntoElement)]
+pub struct Collapsible {
+    id: ElementId,
+    open: bool,
+    children: Vec<AnyElement>,
+}
+
+impl Collapsible {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Collapsible {
+            id: id.into(),
+            open: false,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+}
+
+impl ParentElement for Collapsible {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Collapsible {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let open = self.open;
+        let height = keyed(sub_id(&self.id, "height"), window, cx, || 0.0f32);
+        let full = *height.read(cx);
+        let mounted = presence(
+            sub_id(&self.id, "presence"),
+            open,
+            Duration::from_millis(420),
+            window,
+            cx,
+        )
+        .is_some();
+        let children = self.children;
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .overflow_hidden()
+            .when(mounted, |d| {
+                d.child(measure(&height, div().flex().flex_col().children(children)))
+            })
+            .with_spring(
+                sub_id(&self.id, "open"),
+                motion::spring(motion::SMOOTH, if open { 1.0 } else { 0.0 }),
+                move |el, v| {
+                    // Once fully open, leave the height free so nested changes show at once.
+                    if open && v > 0.995 {
+                        el
+                    } else {
+                        let v = v.clamp(0.0, 1.0);
+                        el.h(px(full * v)).opacity(v)
+                    }
+                },
+            )
+    }
+}
+
+// ---------------------------------------------------------------- Accordion
+
+/// One row of an [`Accordion`]. Add the body with `.child(..)`.
+pub struct AccordionItem {
+    title: SharedString,
+    description: Option<SharedString>,
+    icon: Option<SharedString>,
+    children: Vec<AnyElement>,
+}
+
+impl AccordionItem {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        AccordionItem {
+            title: title.into(),
+            description: None,
+            icon: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = Some(text.into());
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+}
+
+impl ParentElement for AccordionItem {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+/// Stacked rows that open and close. One at a time unless `.multiple()`.
+#[derive(IntoElement)]
+pub struct Accordion {
+    id: ElementId,
+    items: Vec<AccordionItem>,
+    multiple: bool,
+    default_open: Vec<usize>,
+}
+
+impl Accordion {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Accordion {
+            id: id.into(),
+            items: Vec::new(),
+            multiple: false,
+            default_open: Vec::new(),
+        }
+    }
+
+    pub fn item(mut self, item: AccordionItem) -> Self {
+        self.items.push(item);
+        self
+    }
+
+    pub fn multiple(mut self) -> Self {
+        self.multiple = true;
+        self
+    }
+
+    pub fn default_open(mut self, ix: usize) -> Self {
+        self.default_open.push(ix);
+        self
+    }
+}
+
+impl RenderOnce for Accordion {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let initial = self.default_open.clone();
+        let state = keyed(sub_id(&self.id, "open"), window, cx, move || initial);
+        let opened = state.read(cx).clone();
+        let multiple = self.multiple;
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface);
+        for (ix, item) in self.items.into_iter().enumerate() {
+            let id = sub_id(&self.id, format!("item-{ix}"));
+            let open = opened.contains(&ix);
+            let hovered = keyed(sub_id(&id, "hover"), window, cx, || false);
+            let hover = *hovered.read(cx);
+            let state = state.clone();
+
+            let marker = div()
+                .absolute()
+                .left_0()
+                .w(px(3.0))
+                .rounded_full()
+                .bg(t.accent)
+                .with_spring(
+                    sub_id(&id, "marker"),
+                    motion::spring(
+                        motion::SNAPPY,
+                        if open {
+                            1.0
+                        } else if hover {
+                            0.45
+                        } else {
+                            0.0
+                        },
+                    ),
+                    |d, v| {
+                        let v = v.clamp(0.0, 1.0);
+                        d.top(px(24.0 - 14.0 * v)).h(px(28.0 * v)).opacity(v)
+                    },
+                );
+
+            let head = div()
+                .id(id.clone())
+                .relative()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .min_h(px(48.0))
+                .py_2()
+                .cursor_pointer()
+                .when(hover, |d| d.bg(t.surface_raised))
+                .child(marker)
+                .when_some(item.icon, |d, name| {
+                    let color = if open { t.accent } else { t.fg_muted };
+                    d.child(Icon::new(name).size(16.0).color(color))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(item.title))
+                        .when_some(item.description, |d, text| {
+                            d.child(div().text_size(px(11.0)).text_color(t.fg_muted).child(text))
+                        }),
+                )
+                .child(div().with_spring(
+                    sub_id(&id, "chevron"),
+                    motion::spring(motion::SNAPPY, if open { 0.5 } else { 0.0 }),
+                    {
+                        let color = t.fg_muted;
+                        move |d, v| d.child(Icon::new("chevron-down").size(16.0).color(color).rotate(v))
+                    },
+                ))
+                .on_hover(move |over, _, cx| {
+                    let over = *over;
+                    update(&hovered, cx, |h| *h = over);
+                })
+                .on_click(move |_, _, cx| {
+                    update(&state, cx, |opened| {
+                        if let Some(at) = opened.iter().position(|o| *o == ix) {
+                            opened.remove(at);
+                        } else {
+                            if !multiple {
+                                opened.clear();
+                            }
+                            opened.push(ix);
+                        }
+                    })
+                });
+
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .when(ix > 0, |d| d.border_t_1().border_color(t.border))
+                    .child(head)
+                    .child(
+                        Collapsible::new(sub_id(&id, "body")).open(open).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .px_4()
+                                .pt_1()
+                                .pb_4()
+                                .text_color(t.fg_muted)
+                                .children(item.children),
+                        ),
+                    ),
+            );
+        }
+        list
+    }
+}
+
+// ---------------------------------------------------------------- Spoiler
+
+/// Long content cut off with a fade and a "Show more" button.
+#[derive(IntoElement)]
+pub struct Spoiler {
+    id: ElementId,
+    max_height: f32,
+    fade: Option<Hsla>,
+    children: Vec<AnyElement>,
+}
+
+impl Spoiler {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Spoiler {
+            id: id.into(),
+            max_height: 80.0,
+            fade: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = height;
+        self
+    }
+
+    /// The colour behind the spoiler, for the fade. The surface colour by default.
+    pub fn fade_to(mut self, color: Hsla) -> Self {
+        self.fade = Some(color);
+        self
+    }
+}
+
+impl ParentElement for Spoiler {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Spoiler {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let height = keyed(sub_id(&self.id, "height"), window, cx, || 0.0f32);
+        let shown = keyed(sub_id(&self.id, "shown"), window, cx, || false);
+        let full = *height.read(cx);
+        let open = *shown.read(cx);
+        let max = self.max_height;
+        let long = full > max + 1.0;
+        let fade = self.fade.unwrap_or(t.surface);
+
+        let body = measure(&height, div().flex().flex_col().gap_2().children(self.children));
+        let clip = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .overflow_hidden()
+            .child(body)
+            .with_spring(
+                sub_id(&self.id, "open"),
+                motion::spring(motion::SMOOTH, if open { 1.0 } else { 0.0 }),
+                move |el, v| {
+                    if full <= 0.0 {
+                        el.max_h(px(max))
+                    } else if !long {
+                        el
+                    } else {
+                        let v = v.clamp(0.0, 1.0);
+                        el.h(px(lerp(max, full, v))).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .bottom_0()
+                                .w_full()
+                                .h(px(36.0))
+                                .opacity(1.0 - v)
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(fade.opacity(0.0), 0.0),
+                                    linear_color_stop(fade, 1.0),
+                                )),
+                        )
+                    }
+                },
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .items_start()
+            .gap_1()
+            .child(clip)
+            .when(long, |d| {
+                d.child(
+                    Button::new(sub_id(&self.id, "toggle"))
+                        .label(if open { "Show less" } else { "Show more" })
+                        .trailing_icon(if open { "chevron-up" } else { "chevron-down" })
+                        .variant(ButtonVariant::Ghost)
+                        .size(Size::Sm)
+                        .on_click(move |_, _, cx| update(&shown, cx, |s| *s = !*s)),
+                )
+            })
+    }
+}
+
+// ---------------------------------------------------------------- ScrollArea
+
+struct ScrollState {
+    handle: ScrollHandle,
+    /// Scroll range at the last frame, to repaint when it first becomes known.
+    range: f32,
+    hover: bool,
+    /// Where on the thumb a drag took hold.
+    grab: f32,
+}
+
+/// Vertical scrolling with a slim thumb that widens under the pointer.
+#[derive(IntoElement)]
+pub struct ScrollArea {
+    id: ElementId,
+    height: Option<f32>,
+    shadows: bool,
+    fade: Option<Hsla>,
+    children: Vec<AnyElement>,
+}
+
+impl ScrollArea {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        ScrollArea {
+            id: id.into(),
+            height: None,
+            shadows: false,
+            fade: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// Without a height the area fills its parent.
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    /// Fade the top and bottom edges while there is more to see.
+    pub fn shadows(mut self) -> Self {
+        self.shadows = true;
+        self
+    }
+
+    /// The colour behind the area, for the edge fades. The surface colour by default.
+    pub fn fade_to(mut self, color: Hsla) -> Self {
+        self.fade = Some(color);
+        self
+    }
+}
+
+impl ParentElement for ScrollArea {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+/// A [`ScrollArea`] with edge fades turned on.
+pub struct ScrollShadow;
+
+impl ScrollShadow {
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new(id: impl Into<ElementId>) -> ScrollArea {
+        ScrollArea::new(id).shadows()
+    }
+}
+
+impl RenderOnce for ScrollArea {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let state = keyed(sub_id(&self.id, "scroll"), window, cx, || ScrollState {
+            handle: ScrollHandle::new(),
+            range: 0.0,
+            hover: false,
+            grab: 0.0,
+        });
+        let (handle, hover) = {
+            let s = state.read(cx);
+            (s.handle.clone(), s.hover)
+        };
+        let view = handle.bounds().size.height.as_f32();
+        let range = handle.max_offset().y.as_f32().max(0.0);
+        let scrolled = (-handle.offset().y.as_f32()).clamp(0.0, range);
+        let scrollable = range > 0.5 && view > 0.0;
+        let thumb = (view * view / (view + range).max(1.0)).max(28.0).min(view);
+        let travel = (view - thumb).max(1.0);
+        let thumb_top = travel * scrolled / range.max(1.0);
+        let fade = self.fade.unwrap_or(t.surface);
+        let drag_id = self.id.clone();
+
+        let watch = {
+            let state = state.clone();
+            canvas(
+                move |_, window, cx| {
+                    let now = state.read(cx).handle.max_offset().y.as_f32();
+                    if (state.read(cx).range - now).abs() > 0.5 {
+                        let state = state.clone();
+                        window.on_next_frame(move |_, cx| update(&state, cx, |s| s.range = now));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size(px(1.0))
+        };
+
+        let edge = |top: bool, strength: f32| {
+            let (from, to) = if top { (1.0, 0.0) } else { (0.0, 1.0) };
+            div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .h(px(28.0))
+                .map(|d| if top { d.top_0() } else { d.bottom_0() })
+                .opacity(strength)
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(fade.opacity(from), 0.0),
+                    linear_color_stop(fade.opacity(to), 1.0),
+                ))
+        };
+
+        let grab_state = state.clone();
+        let hover_state = state.clone();
+        let move_state = state.clone();
+        let thumb_bar = div()
+            .id(sub_id(&self.id, "thumb"))
+            .absolute()
+            .right(px(2.0))
+            .top(px(thumb_top))
+            .h(px(thumb))
+            .rounded_full()
+            .on_drag(HandleDrag(self.id.clone()), move |drag, offset, _, cx| {
+                update(&grab_state, cx, |s| s.grab = offset.y.as_f32());
+                cx.new(|_| drag.clone())
+            })
+            .with_spring(
+                sub_id(&self.id, "thumb-width"),
+                motion::spring(motion::SNAPPY, if hover { 1.0 } else { 0.0 }),
+                {
+                    let color = t.fg_subtle;
+                    move |d, v| {
+                        let v = v.clamp(0.0, 1.0);
+                        d.w(px(4.0 + 4.0 * v)).bg(color.opacity(0.35 + 0.35 * v))
+                    }
+                },
+            );
+
+        div()
+            .id(sub_id(&self.id, "frame"))
+            .relative()
+            .w_full()
+            .map(|d| match self.height {
+                Some(h) => d.h(px(h)).flex_none(),
+                None => d.h_full(),
+            })
+            .child(
+                div()
+                    .id(self.id.clone())
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(div().flex().flex_col().children(self.children)),
+            )
+            .child(watch)
+            .when(self.shadows && scrolled > 0.5, |d| {
+                d.child(edge(true, (scrolled / 24.0).min(1.0)))
+            })
+            .when(self.shadows && range - scrolled > 0.5, |d| {
+                d.child(edge(false, ((range - scrolled) / 24.0).min(1.0)))
+            })
+            .when(scrollable, |d| d.child(thumb_bar))
+            .on_hover(move |over, _, cx| {
+                let over = *over;
+                update(&hover_state, cx, |s| s.hover = over);
+            })
+            .on_drag_move::<HandleDrag>(move |e: &DragMoveEvent<HandleDrag>, _, cx| {
+                if e.drag(cx).0 != drag_id {
+                    return;
+                }
+                let y = e.event.position.y.as_f32() - e.bounds.origin.y.as_f32();
+                let grab = move_state.read(cx).grab;
+                let ratio = ((y - grab) / travel).clamp(0.0, 1.0);
+                update(&move_state, cx, |s| {
+                    let x = s.handle.offset().x;
+                    s.handle.set_offset(point(x, px(-ratio * range)));
+                });
+            })
+    }
+}
+
+// ---------------------------------------------------------------- Splitter
+
+struct SplitState {
+    ratio: f32,
+    hover: bool,
+}
+
+/// Two panes with a draggable bar between them. Double click the bar to reset.
+#[derive(IntoElement)]
+pub struct Splitter {
+    id: ElementId,
+    first: Option<AnyElement>,
+    second: Option<AnyElement>,
+    vertical: bool,
+    initial: f32,
+    min: f32,
+    height: f32,
+    on_change: Option<ValueHandler<f32>>,
+}
+
+impl Splitter {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Splitter {
+            id: id.into(),
+            first: None,
+            second: None,
+            vertical: false,
+            initial: 0.5,
+            min: 0.15,
+            height: 220.0,
+            on_change: None,
+        }
+    }
+
+    pub fn first(mut self, pane: impl IntoElement) -> Self {
+        self.first = Some(pane.into_any_element());
+        self
+    }
+
+    pub fn second(mut self, pane: impl IntoElement) -> Self {
+        self.second = Some(pane.into_any_element());
+        self
+    }
+
+    /// Panes above each other instead of side by side.
+    pub fn vertical(mut self) -> Self {
+        self.vertical = true;
+        self
+    }
+
+    /// The first pane's share, 0 to 1.
+    pub fn initial(mut self, ratio: f32) -> Self {
+        self.initial = ratio;
+        self
+    }
+
+    /// The smallest share either pane can have.
+    pub fn min(mut self, share: f32) -> Self {
+        self.min = share.clamp(0.0, 0.45);
+        self
+    }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    pub fn on_change(mut self, f: impl Fn(&f32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for Splitter {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let initial = self.initial.clamp(self.min, 1.0 - self.min);
+        let state = keyed(sub_id(&self.id, "split"), window, cx, move || SplitState {
+            ratio: initial,
+            hover: false,
+        });
+        let (ratio, hover) = {
+            let s = state.read(cx);
+            (s.ratio, s.hover)
+        };
+        let vertical = self.vertical;
+        let min = self.min;
+        let drag_id = self.id.clone();
+        let on_change = self.on_change;
+
+        let grip = div().rounded_full().with_spring(
+            sub_id(&self.id, "grip"),
+            motion::spring(motion::SNAPPY, if hover { 1.0 } else { 0.0 }),
+            {
+                let (rest, over) = (t.border_strong, t.accent);
+                move |d, v| {
+                    let v = v.clamp(0.0, 1.0);
+                    let (long, thick) = (32.0 + 24.0 * v, 3.0 + v);
+                    let d = d.bg(motion::mix(rest, over, v));
+                    if vertical {
+                        d.w(px(long)).h(px(thick))
+                    } else {
+                        d.w(px(thick)).h(px(long))
+                    }
+                }
+            },
+        );
+
+        let hover_state = state.clone();
+        let reset = state.clone();
+        let handle = div()
+            .id(sub_id(&self.id, "handle"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .map(|d| {
+                if vertical {
+                    d.h(px(10.0)).w_full().cursor_row_resize()
+                } else {
+                    d.w(px(10.0)).h_full().cursor_col_resize()
+                }
+            })
+            .child(grip)
+            .on_hover(move |over, _, cx| {
+                let over = *over;
+                update(&hover_state, cx, |s| s.hover = over);
+            })
+            .on_click(move |event, _, cx| {
+                if event.click_count() == 2 {
+                    update(&reset, cx, |s| s.ratio = initial);
+                }
+            })
+            .on_drag(HandleDrag(self.id.clone()), |drag, _, _, cx| {
+                cx.new(|_| drag.clone())
+            });
+
+        let pane = || div().flex().flex_col().min_w_0().min_h_0().overflow_hidden();
+        div()
+            .flex()
+            .map(|d| if vertical { d.flex_col() } else { d.flex_row() })
+            .flex_none()
+            .w_full()
+            .h(px(self.height))
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border)
+            .child(
+                pane()
+                    .flex_none()
+                    .map(|d| {
+                        if vertical {
+                            d.h(relative(ratio)).w_full()
+                        } else {
+                            d.w(relative(ratio)).h_full()
+                        }
+                    })
+                    .when_some(self.first, |d, p| d.child(p)),
+            )
+            .child(handle)
+            .child(pane().flex_1().when_some(self.second, |d, p| d.child(p)))
+            .on_drag_move::<HandleDrag>(move |e: &DragMoveEvent<HandleDrag>, window, cx| {
+                if e.drag(cx).0 != drag_id {
+                    return;
+                }
+                let (at, length) = if vertical {
+                    (
+                        e.event.position.y.as_f32() - e.bounds.origin.y.as_f32(),
+                        e.bounds.size.height.as_f32(),
+                    )
+                } else {
+                    (
+                        e.event.position.x.as_f32() - e.bounds.origin.x.as_f32(),
+                        e.bounds.size.width.as_f32(),
+                    )
+                };
+                let next = (at / length.max(1.0)).clamp(min, 1.0 - min);
+                update(&state, cx, |s| s.ratio = next);
+                if let Some(f) = &on_change {
+                    f(&next, window, cx);
+                }
+            })
+    }
+}
+
+// ---------------------------------------------------------------- Resizable
+
+/// A box resized by pulling its bottom right corner.
+#[derive(IntoElement)]
+pub struct Resizable {
+    id: ElementId,
+    initial: (f32, f32),
+    min: (f32, f32),
+    max: (f32, f32),
+    children: Vec<AnyElement>,
+}
+
+impl Resizable {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Resizable {
+            id: id.into(),
+            initial: (280.0, 160.0),
+            min: (120.0, 80.0),
+            max: (800.0, 600.0),
+            children: Vec::new(),
+        }
+    }
+
+    pub fn initial(mut self, width: f32, height: f32) -> Self {
+        self.initial = (width, height);
+        self
+    }
+
+    pub fn min(mut self, width: f32, height: f32) -> Self {
+        self.min = (width, height);
+        self
+    }
+
+    pub fn max(mut self, width: f32, height: f32) -> Self {
+        self.max = (width, height);
+        self
+    }
+}
+
+impl ParentElement for Resizable {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Resizable {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let initial = self.initial;
+        let state = keyed(sub_id(&self.id, "size"), window, cx, move || initial);
+        let (w, h) = *state.read(cx);
+        let (min, max) = (self.min, self.max);
+        let drag_id = self.id.clone();
+
+        let grip = div()
+            .id(sub_id(&self.id, "grip"))
+            .absolute()
+            .right(px(2.0))
+            .bottom(px(2.0))
+            .p(px(2.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.surface_raised))
+            .child(Icon::new("move-diagonal-2").size(14.0).color(t.fg_subtle))
+            .on_drag(HandleDrag(self.id.clone()), |drag, _, _, cx| {
+                cx.new(|_| drag.clone())
+            });
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(w))
+            .h(px(h))
+            .overflow_hidden()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface)
+            .children(self.children)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .bottom(px(4.0))
+                    .text_size(px(10.0))
+                    .text_color(t.fg_subtle)
+                    .child(format!("{w:.0} x {h:.0}")),
+            )
+            .child(grip)
+            .on_drag_move::<HandleDrag>(move |e: &DragMoveEvent<HandleDrag>, _, cx| {
+                if e.drag(cx).0 != drag_id {
+                    return;
+                }
+                let x = e.event.position.x.as_f32() - e.bounds.origin.x.as_f32();
+                let y = e.event.position.y.as_f32() - e.bounds.origin.y.as_f32();
+                let next = (x.max(min.0).min(max.0), y.max(min.1).min(max.1));
+                update(&state, cx, |s| *s = next);
+            })
+    }
+}
+
+// ---------------------------------------------------------------- DeviceFrame
+
+#[derive(Clone, PartialEq)]
+enum Device {
+    Phone,
+    Browser(SharedString),
+}
+
+/// A phone or a browser window around some content.
+#[derive(IntoElement)]
+pub struct DeviceFrame {
+    device: Device,
+    width: f32,
+    height: f32,
+    children: Vec<AnyElement>,
+}
+
+impl DeviceFrame {
+    pub fn phone() -> Self {
+        DeviceFrame {
+            device: Device::Phone,
+            width: 260.0,
+            height: 520.0,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn browser(url: impl Into<SharedString>) -> Self {
+        DeviceFrame {
+            device: Device::Browser(url.into()),
+            width: 520.0,
+            height: 320.0,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn size(mut self, width: f32, height: f32) -> Self {
+        self.width = width;
+        self.height = height;
+        self
+    }
+}
+
+impl ParentElement for DeviceFrame {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for DeviceFrame {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let screen = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .children(self.children);
+        let frame = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(self.width))
+            .h(px(self.height))
+            .overflow_hidden()
+            .bg(t.surface)
+            .shadow(t.shadow_lg());
+        match self.device {
+            Device::Phone => frame
+                .rounded(px(40.0))
+                .border(px(8.0))
+                .border_color(t.border_strong)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(20.0))
+                        .h(px(34.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("9:41")
+                        .child(div().w(px(80.0)).h(px(20.0)).rounded_full().bg(t.fg))
+                        .child(Icon::new("battery-full").size(15.0)),
+                )
+                .child(screen)
+                .child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .py_2()
+                        .child(div().w(px(96.0)).h(px(4.0)).rounded_full().bg(t.fg_subtle)),
+                ),
+            Device::Browser(url) => frame
+                .rounded(px(t.radius + 2.0))
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .h(px(38.0))
+                        .bg(t.surface_raised)
+                        .children(
+                            [t.danger, t.warning, t.success]
+                                .map(|c| div().size(px(10.0)).rounded_full().bg(c)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .items_center()
+                                .gap_2()
+                                .ml_2()
+                                .px_3()
+                                .h(px(24.0))
+                                .rounded_full()
+                                .bg(t.surface_sunken)
+                                .text_size(px(11.0))
+                                .text_color(t.fg_muted)
+                                .child(Icon::new("lock").size(11.0).color(t.fg_subtle))
+                                .child(url),
+                        ),
+                )
+                .child(screen),
+        }
+    }
+}
