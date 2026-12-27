@@ -21,7 +21,7 @@ component shows how it looks and moves, with its code.
 4. Site: static, sidebar with the same groups as the gallery, search, one page per component with
    preview, code sample and options; light and dark.
 5. Generate the page list from the gallery's demos so the two cannot drift apart.
-6. Deploy (Netlify, as `boardlocal-site` does).
+6. Deploy to GitHub Pages: <https://salah-driwa.github.io/glint-site/>.
 
 ## Unknown until the spike
 
