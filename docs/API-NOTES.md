@@ -113,3 +113,19 @@ Use `Size` for your own sized components. Do not edit button.rs, or any core fil
 
 Write only your category files in `crates/glint/src/components/` (or `src/fx/`) and your gallery pages.
 Do not depend on another category's components (only `button`), since they are being written at the same time.
+
+## Motion and scrolling (added after the first build: use these)
+
+The library now compiles. Check with `CARGO_TARGET_DIR='D:\glint-build' cargo check -p glint --message-format short`
+(and `-p gallery`). Others edit other files at the same time: fix only errors in your own files.
+
+- `crate::reveal`: `Motion { entrance, easing, duration_ms, delay_ms, stagger_ms }`, `Entrance`, `Easing`,
+  `Appear::new(id).motion(m).index(i, n).child(el)`, `defaults(cx)`, `on_view(&id, window, cx) -> OnView`.
+- A component with an entrance takes `.motion(Motion)` (default `reveal::defaults(cx)`) and starts when it
+  scrolls into view:
+  `let how = self.motion.unwrap_or_else(|| defaults(cx)); let view = on_view(&self.id, window, cx);`
+  then a `.relative()` parent with `.child(view.probe())`, and
+  `drawing.with_animation(view.key.clone(), how.animation(count), move |d, t| { let v = if view_shown { how.progress(t, ix, count) } else { 0.0 }; .. })`
+  (copy `view.shown` out first). `Entrance::None` must show the finished state.
+- `crate::scroll::{ScrollView, Scrollbar, ScrollbarStyle}`: use these for scrolling areas.
+- `crate::reveal::bezier` and `Easing::apply` for curves.

@@ -10,7 +10,7 @@ use std::{
 
 use gpui::{
     AnimationExt as _, Div, DragMoveEvent, Empty, Global, MouseDownEvent, MouseUpEvent, Render, ScrollHandle,
-    Subscription, WeakEntity,
+    SpringConfig, Subscription, WeakEntity,
 };
 
 use crate::components::button::{Button, ButtonVariant, Size};
@@ -18,6 +18,8 @@ use crate::input::{Input, text_state};
 use crate::overlay::{MODAL, TOAST, TriggerBounds, trigger_bounds, window_layer};
 use crate::prelude::*;
 use crate::presence::{Phase, presence};
+use crate::reveal::{Easing, Entrance, Motion};
+use crate::scroll::Scrollbar;
 use crate::state::{keyed, sub_id, update};
 
 /// Popups sit above dialogs, so a menu opened inside a dialog is still on top.
@@ -143,6 +145,106 @@ pub(crate) fn reveal<E: Styled + IntoElement + 'static>(
         },
     )
     .into_any_element()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chosen entrances
+// ---------------------------------------------------------------------------------------------
+//
+// Overlays take a `Motion` of their own rather than the app-wide one, which is paced for page
+// content. `Grow` zooms, `Drop` and `Rise` come from above and below, the slides from a side.
+// The delay is not used; leaving plays the entrance backwards.
+
+/// What a dialog's parts follow when no motion is chosen.
+fn overlay_motion() -> Motion {
+    Motion::new(Entrance::Rise).duration(240).delay(0).stagger(40)
+}
+
+/// How long a closing overlay stays on screen.
+fn leave_time(motion: Option<Motion>) -> Duration {
+    match motion {
+        Some(how) if how.entrance == Entrance::None => Duration::ZERO,
+        Some(how) => Duration::from_millis(how.duration_ms + 40),
+        None => EXIT,
+    }
+}
+
+/// A spring that settles in about the chosen duration; `Back` and `Elastic` overshoot.
+fn spring_of(how: Motion) -> SpringConfig {
+    let speed = 6600.0 / how.duration_ms.max(60) as f32;
+    let damping = match how.easing {
+        Easing::Back => 0.62,
+        Easing::Elastic => 0.38,
+        _ => 1.0,
+    };
+    SpringConfig::new(speed * speed, 2.0 * damping * speed, 1.0)
+}
+
+/// How far from rest a panel starts.
+fn travel(entrance: Entrance) -> (f32, f32) {
+    match entrance {
+        Entrance::Rise => (0.0, 24.0),
+        Entrance::Drop => (0.0, -24.0),
+        Entrance::SlideLeft => (48.0, 0.0),
+        Entrance::SlideRight => (-48.0, 0.0),
+        Entrance::None | Entrance::Fade | Entrance::Wipe | Entrance::Grow => (0.0, 0.0),
+    }
+}
+
+/// Like [`reveal`], by the caller's `motion` when there is one. `width` lets `Grow` zoom.
+fn panel_in<E: Styled + IntoElement + 'static>(
+    id: ElementId,
+    phase: Phase,
+    motion: Option<Motion>,
+    from: (f32, f32),
+    width: Option<f32>,
+    el: E,
+) -> AnyElement {
+    let Some(how) = motion else {
+        return reveal(id, phase, from, el);
+    };
+    if how.entrance == Entrance::None {
+        return el.into_any_element();
+    }
+    let target = if phase == Phase::Entering { 1.0 } else { 0.0 };
+    let (dx, dy) = travel(how.entrance);
+    let zoom = width.filter(|_| how.entrance == Entrance::Grow);
+    el.with_spring(
+        id,
+        motion::spring(spring_of(how), target).from(0.0),
+        move |el, v| {
+            let el = el
+                .relative()
+                .left(px(dx * (1.0 - v)))
+                .top(px(dy * (1.0 - v)))
+                .opacity(v.clamp(0.0, 1.0));
+            match zoom {
+                Some(width) => el.w(px(width * (0.82 + 0.18 * v))),
+                None => el,
+            }
+        },
+    )
+    .into_any_element()
+}
+
+/// Part `ix` of `count` of a dialog, following the panel in.
+fn part(id: &ElementId, how: Motion, ix: usize, count: usize, el: impl IntoElement) -> AnyElement {
+    let clock = how.delay(how.duration_ms / 3);
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .child(el)
+        .with_animation(
+            sub_id(id, format!("part-{ix}")),
+            clock.animation(count),
+            move |d, t| {
+                let v = clock.progress(t, ix, count);
+                d.top(px(10.0 * (1.0 - v))).opacity(v.clamp(0.0, 1.0))
+            },
+        )
+        .into_any_element()
 }
 
 /// The look shared by every floating panel.
@@ -304,6 +406,9 @@ pub struct Dialog {
     children: Vec<AnyElement>,
     footer: Vec<AnyElement>,
     on_close: Option<Handler>,
+    motion: Option<Motion>,
+    radius: Option<f32>,
+    close_button: bool,
 }
 
 impl Dialog {
@@ -317,7 +422,26 @@ impl Dialog {
             children: Vec::new(),
             footer: Vec::new(),
             on_close: None,
+            motion: None,
+            radius: None,
+            close_button: true,
         }
+    }
+
+    /// Entrance and speed; its `stagger_ms` spaces out the parts, 0 brings them together.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    pub fn close_button(mut self, show: bool) -> Self {
+        self.close_button = show;
+        self
     }
 
     pub fn open(mut self, open: bool) -> Self {
@@ -368,11 +492,52 @@ impl RenderOnce for Dialog {
             window,
             cx,
         );
-        let Some(phase) = presence(sub_id(&self.id, "presence"), self.open, EXIT, window, cx) else {
+        let exit = leave_time(self.motion);
+        let Some(phase) = presence(sub_id(&self.id, "presence"), self.open, exit, window, cx) else {
             return nothing();
         };
         let t = cx.theme().clone();
         let height = f32::from(window.viewport_size().height);
+        let scroll = keyed(sub_id(&self.id, "scroll"), window, cx, ScrollHandle::new)
+            .read(cx)
+            .clone();
+        let how = self.motion.unwrap_or_else(overlay_motion);
+        let count = 1 + self.children.len() + usize::from(!self.footer.is_empty());
+        let head = div()
+            .flex()
+            .items_start()
+            .gap(px(12.0))
+            .child(title_block(&t, self.title, self.description))
+            .when(self.close_button, |d| {
+                d.child(close_button(sub_id(&self.id, "x"), close.clone()))
+            });
+        let children: Vec<AnyElement> = self
+            .children
+            .into_iter()
+            .enumerate()
+            .map(|(ix, child)| part(&self.id, how, ix + 1, count, child))
+            .collect();
+        let body = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(
+                div()
+                    .id(sub_id(&self.id, "body"))
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .gap(px(10.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(children),
+            )
+            .child(Scrollbar::new(sub_id(&self.id, "scrollbar"), &scroll));
+        let footer = (!self.footer.is_empty()).then(|| {
+            let row = div().flex().justify_end().gap(px(8.0)).children(self.footer);
+            part(&self.id, how, count - 1, count, row)
+        });
         let panel = surface(&t)
             .occlude()
             .w(px(self.width))
@@ -381,30 +546,19 @@ impl RenderOnce for Dialog {
             .flex_col()
             .gap(px(14.0))
             .p(px(20.0))
-            .rounded(px(t.radius + 4.0))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(12.0))
-                    .child(title_block(&t, self.title, self.description))
-                    .child(close_button(sub_id(&self.id, "x"), close.clone())),
-            )
-            .child(
-                div()
-                    .id(sub_id(&self.id, "body"))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .overflow_y_scroll()
-                    .children(self.children),
-            )
-            .when(!self.footer.is_empty(), |d| {
-                d.child(div().flex().justify_end().gap(px(8.0)).children(self.footer))
-            });
-        let inside = stage()
-            .child(reveal(sub_id(&self.id, "panel"), phase, (0.0, 24.0), panel))
-            .into_any_element();
+            .rounded(px(self.radius.unwrap_or(t.radius + 4.0)))
+            .child(part(&self.id, how, 0, count, head))
+            .child(body)
+            .children(footer);
+        let panel = panel_in(
+            sub_id(&self.id, "panel"),
+            phase,
+            self.motion,
+            (0.0, 24.0),
+            Some(self.width),
+            panel,
+        );
+        let inside = stage().child(panel).into_any_element();
         modal(&self.id, phase, top, Some(close), inside, window, cx)
     }
 }
@@ -574,6 +728,8 @@ pub struct Drawer {
     description: Option<SharedString>,
     children: Vec<AnyElement>,
     on_close: Option<Handler>,
+    motion: Option<Motion>,
+    close_button: bool,
 }
 
 impl Drawer {
@@ -587,7 +743,20 @@ impl Drawer {
             description: None,
             children: Vec::new(),
             on_close: None,
+            motion: None,
+            close_button: true,
         }
+    }
+
+    /// Entrance and speed. The slides come in from the drawer's own edge.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+
+    pub fn close_button(mut self, show: bool) -> Self {
+        self.close_button = show;
+        self
     }
 
     pub fn open(mut self, open: bool) -> Self {
@@ -637,11 +806,31 @@ impl RenderOnce for Drawer {
             window,
             cx,
         );
-        let Some(phase) = presence(sub_id(&self.id, "presence"), self.open, EXIT, window, cx) else {
+        let exit = leave_time(self.motion);
+        let Some(phase) = presence(sub_id(&self.id, "presence"), self.open, exit, window, cx) else {
             return nothing();
         };
         let t = cx.theme().clone();
         let (side, extent) = (self.side, self.size);
+        let scroll = keyed(sub_id(&self.id, "scroll"), window, cx, ScrollHandle::new)
+            .read(cx)
+            .clone();
+        let how = self.motion.unwrap_or_else(overlay_motion);
+        let count = 1 + self.children.len();
+        let children: Vec<AnyElement> = self
+            .children
+            .into_iter()
+            .enumerate()
+            .map(|(ix, child)| part(&self.id, how, ix + 1, count, child))
+            .collect();
+        let head = div()
+            .flex()
+            .items_start()
+            .gap(px(12.0))
+            .child(title_block(&t, self.title, self.description))
+            .when(self.close_button, |d| {
+                d.child(close_button(sub_id(&self.id, "x"), close.clone()))
+            });
         let panel = surface(&t)
             .absolute()
             .occlude()
@@ -656,36 +845,61 @@ impl RenderOnce for Drawer {
                 Side::Top => d.left_0().w_full().h(px(extent)),
                 Side::Bottom => d.left_0().w_full().h(px(extent)),
             })
+            .child(part(&self.id, how, 0, count, head))
             .child(
                 div()
-                    .flex()
-                    .items_start()
-                    .gap(px(12.0))
-                    .child(title_block(&t, self.title, self.description))
-                    .child(close_button(sub_id(&self.id, "x"), close.clone())),
-            )
-            .child(
-                div()
-                    .id(sub_id(&self.id, "body"))
-                    .flex_1()
-                    .min_h(px(0.0))
+                    .relative()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .overflow_y_scroll()
-                    .children(self.children),
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(
+                        div()
+                            .id(sub_id(&self.id, "body"))
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .children(children),
+                    )
+                    .child(Scrollbar::new(sub_id(&self.id, "scrollbar"), &scroll)),
             );
         let target = if phase == Phase::Entering { 1.0 } else { 0.0 };
+        // Where the panel starts: how far past its edge, then how it moves and fades.
+        let entrance = self.motion.map(|how| how.entrance);
+        let config = self.motion.map_or(motion::SMOOTH, spring_of);
+        let slides = matches!(
+            entrance,
+            None | Some(Entrance::SlideLeft | Entrance::SlideRight | Entrance::Wipe)
+        );
         let panel = panel.with_spring(
             sub_id(&self.id, "slide"),
-            motion::spring(motion::SMOOTH, target).from(0.0),
+            motion::spring(config, target).from(0.0),
             move |d, v| {
-                let hidden = px(-(extent + 40.0) * (1.0 - v));
+                let v = if entrance == Some(Entrance::None) { 1.0 } else { v };
+                let away = 1.0 - v;
+                let edge = match entrance {
+                    _ if slides => -(extent + 40.0) * away,
+                    Some(Entrance::Rise | Entrance::Drop) => -48.0 * away,
+                    _ => 0.0,
+                };
+                let d = match side {
+                    Side::Left => d.left(px(edge)),
+                    Side::Right => d.right(px(edge)),
+                    Side::Top => d.top(px(edge)),
+                    Side::Bottom => d.bottom(px(edge)),
+                };
+                let d = if slides { d } else { d.opacity(v.clamp(0.0, 1.0)) };
+                if entrance != Some(Entrance::Grow) {
+                    return d;
+                }
+                let grown = px(extent * (0.7 + 0.3 * v));
                 match side {
-                    Side::Left => d.left(hidden),
-                    Side::Right => d.right(hidden),
-                    Side::Top => d.top(hidden),
-                    Side::Bottom => d.bottom(hidden),
+                    Side::Left | Side::Right => d.w(grown),
+                    Side::Top | Side::Bottom => d.h(grown),
                 }
             },
         );
@@ -924,6 +1138,9 @@ pub struct Popover {
     content: Option<Content>,
     placement: Placement,
     width: f32,
+    motion: Option<Motion>,
+    radius: Option<f32>,
+    padding: f32,
 }
 
 impl Popover {
@@ -934,11 +1151,29 @@ impl Popover {
             content: None,
             placement: Placement::BottomStart,
             width: 260.0,
+            motion: None,
+            radius: None,
+            padding: 14.0,
         }
     }
 
     pub fn trigger(mut self, trigger: impl IntoElement) -> Self {
         self.trigger = Some(trigger.into_any_element());
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    pub fn padding(mut self, padding: f32) -> Self {
+        self.padding = padding;
         self
     }
 
@@ -969,7 +1204,13 @@ impl RenderOnce for Popover {
             Rc::new(move |_, cx| update(&open_state, cx, |o| *o = false))
         };
         let top = layer(sub_id(&self.id, "layer"), open, escape(close.clone()), window, cx);
-        let phase = presence(sub_id(&self.id, "presence"), open, EXIT, window, cx);
+        let phase = presence(
+            sub_id(&self.id, "presence"),
+            open,
+            leave_time(self.motion),
+            window,
+            cx,
+        );
         let t = cx.theme().clone();
         let popup = phase.map(|phase| {
             let body = self
@@ -978,16 +1219,17 @@ impl RenderOnce for Popover {
                 .map(|content| content(close.clone(), window, cx));
             let at = bounds.read(cx).0;
             let outside = close.clone();
-            let panel = surface(&t).w(px(self.width)).p(px(14.0)).children(body).when(
-                phase == Phase::Entering,
-                |d| {
-                    d.on_mouse_down_out(move |e, window, cx| {
-                        if is_top(&top, cx) && !at.contains(&e.position) {
-                            outside(window, cx);
-                        }
-                    })
-                },
-            );
+            let mut panel = surface(&t).w(px(self.width)).p(px(self.padding)).children(body);
+            if let Some(radius) = self.radius {
+                panel = panel.rounded(px(radius));
+            }
+            let panel = panel.when(phase == Phase::Entering, |d| {
+                d.on_mouse_down_out(move |e, window, cx| {
+                    if is_top(&top, cx) && !at.contains(&e.position) {
+                        outside(window, cx);
+                    }
+                })
+            });
             let (own, on, offset, from) = self.placement.geometry();
             attach(
                 at,
@@ -995,7 +1237,14 @@ impl RenderOnce for Popover {
                 on,
                 offset,
                 true,
-                reveal(sub_id(&self.id, "panel"), phase, from, panel),
+                panel_in(
+                    sub_id(&self.id, "panel"),
+                    phase,
+                    self.motion,
+                    from,
+                    Some(self.width),
+                    panel,
+                ),
             )
         });
         div()
@@ -1596,6 +1845,23 @@ pub(crate) fn menu(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
+    menu_with(id, open, anchor, keep_out, items, close, side, None, window, cx)
+}
+
+/// [`menu`] with a chosen entrance.
+#[allow(clippy::too_many_arguments)]
+fn menu_with(
+    id: &ElementId,
+    open: bool,
+    anchor: MenuAnchor,
+    keep_out: Bounds<Pixels>,
+    items: Rc<Vec<MenuItem>>,
+    close: Handler,
+    side: Option<SideHandler>,
+    motion: Option<Motion>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
     let state = keyed(sub_id(id, "menu"), window, cx, MenuState::default);
     if state.read(cx).was_open != open {
         state.update(cx, |s, _| {
@@ -1611,7 +1877,7 @@ pub(crate) fn menu(
         Rc::new(move |key, window, cx| menu_key(key, &items, &state, &close, &side, window, cx))
     };
     let top = layer(sub_id(id, "layer"), open, keys, window, cx);
-    let phase = presence(sub_id(id, "presence"), open, EXIT, window, cx)?;
+    let phase = presence(sub_id(id, "presence"), open, leave_time(motion), window, cx)?;
     let t = cx.theme().clone();
     let (path, active) = {
         let s = state.read(cx);
@@ -1633,7 +1899,11 @@ pub(crate) fn menu(
         }
         let mut panel = surface(&t)
             .relative()
-            .min_w(px(210.0))
+            .min_w(px(if motion.is_some_and(|m| m.entrance == Entrance::Grow) {
+                0.0
+            } else {
+                210.0
+            }))
             .p(px(4.0))
             .flex()
             .flex_col()
@@ -1742,14 +2012,21 @@ pub(crate) fn menu(
                         on,
                         offset,
                         true,
-                        reveal(panel_id, phase, from, panel),
+                        panel_in(panel_id, phase, motion, from, Some(210.0), panel),
                     )
                 }
                 MenuAnchor::At(position) => deferred(
                     anchored()
                         .position(*position)
                         .snap_to_window_with_margin(px(8.0))
-                        .child(div().occlude().child(reveal(panel_id, phase, (0.0, -8.0), panel))),
+                        .child(div().occlude().child(panel_in(
+                            panel_id,
+                            phase,
+                            motion,
+                            (0.0, -8.0),
+                            Some(210.0),
+                            panel,
+                        ))),
                 )
                 .with_priority(POPUP_LAYER)
                 .into_any_element(),
@@ -1763,7 +2040,7 @@ pub(crate) fn menu(
                 Anchor::TopRight,
                 (6.0, -5.0),
                 true,
-                reveal(panel_id, phase, (-8.0, 0.0), panel),
+                panel_in(panel_id, phase, motion, (-8.0, 0.0), Some(210.0), panel),
             )
         });
     }
@@ -1777,6 +2054,7 @@ pub struct DropdownMenu {
     trigger: Option<AnyElement>,
     items: Vec<MenuItem>,
     placement: Placement,
+    motion: Option<Motion>,
 }
 
 impl DropdownMenu {
@@ -1786,6 +2064,7 @@ impl DropdownMenu {
             trigger: None,
             items: Vec::new(),
             placement: Placement::BottomStart,
+            motion: None,
         }
     }
 
@@ -1796,6 +2075,11 @@ impl DropdownMenu {
 
     pub fn items(mut self, items: Vec<MenuItem>) -> Self {
         self.items = items;
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
         self
     }
 
@@ -1815,7 +2099,7 @@ impl RenderOnce for DropdownMenu {
             Rc::new(move |_, cx| update(&open_state, cx, |o| *o = false))
         };
         let at = bounds.read(cx).0;
-        let popup = menu(
+        let popup = menu_with(
             &self.id,
             open,
             MenuAnchor::Below(at, self.placement),
@@ -1823,6 +2107,7 @@ impl RenderOnce for DropdownMenu {
             Rc::new(self.items),
             close,
             None,
+            self.motion,
             window,
             cx,
         );
@@ -1844,6 +2129,7 @@ impl RenderOnce for DropdownMenu {
 /// Right-click its children to open a menu at the pointer.
 #[derive(IntoElement)]
 pub struct ContextMenu {
+    motion: Option<Motion>,
     id: ElementId,
     items: Vec<MenuItem>,
     children: Vec<AnyElement>,
@@ -1852,10 +2138,16 @@ pub struct ContextMenu {
 impl ContextMenu {
     pub fn new(id: impl Into<ElementId>) -> Self {
         ContextMenu {
+            motion: None,
             id: id.into(),
             items: Vec::new(),
             children: Vec::new(),
         }
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn items(mut self, items: Vec<MenuItem>) -> Self {
@@ -1880,7 +2172,7 @@ impl RenderOnce for ContextMenu {
             let state = state.clone();
             Rc::new(move |_, cx| update(&state, cx, |s| s.0 = false))
         };
-        let popup = menu(
+        let popup = menu_with(
             &self.id,
             open,
             MenuAnchor::At(position),
@@ -1888,6 +2180,7 @@ impl RenderOnce for ContextMenu {
             Rc::new(self.items),
             close,
             None,
+            self.motion,
             window,
             cx,
         );
@@ -2266,6 +2559,8 @@ struct Toasts {
     list: Vec<ToastEntry>,
     next: usize,
     hovered: bool,
+    /// How long a leaving toast takes, as the stack drawing it says.
+    exit: Option<Duration>,
 }
 
 impl Global for Toasts {}
@@ -2305,10 +2600,11 @@ fn dismiss_toast(key: usize, window: &mut Window, cx: &mut App) {
         return;
     };
     entry.leaving = true;
+    let exit = toasts.exit.unwrap_or(EXIT);
     cx.refresh_windows();
     window
         .spawn(cx, async move |cx| {
-            cx.background_executor().timer(EXIT).await;
+            cx.background_executor().timer(exit).await;
             cx.update(|_, cx| {
                 let toasts = cx.default_global::<Toasts>();
                 toasts.list.retain(|e| e.key != key);
@@ -2331,11 +2627,24 @@ pub enum ToastCorner {
     BottomRight,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ToastVariant {
+    #[default]
+    Surface,
+    /// Tinted with the toast's tone.
+    Soft,
+    /// A spine of the tone down the left side.
+    Accent,
+}
+
 /// Draws the queued toasts in a corner. Put one in the window.
 #[derive(IntoElement)]
 pub struct ToastStack {
     id: ElementId,
     corner: ToastCorner,
+    motion: Option<Motion>,
+    width: f32,
+    variant: ToastVariant,
 }
 
 impl ToastStack {
@@ -2343,7 +2652,26 @@ impl ToastStack {
         ToastStack {
             id: id.into(),
             corner: ToastCorner::BottomRight,
+            motion: None,
+            width: 340.0,
+            variant: ToastVariant::Surface,
         }
+    }
+
+    /// How toasts arrive and leave; without one they slide in from the nearer side.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub fn variant(mut self, variant: ToastVariant) -> Self {
+        self.variant = variant;
+        self
     }
 
     pub fn corner(mut self, corner: ToastCorner) -> Self {
@@ -2366,6 +2694,7 @@ impl RenderOnce for ToastStack {
         if entries.is_empty() {
             return nothing();
         }
+        cx.default_global::<Toasts>().exit = Some(leave_time(self.motion));
         let t = cx.theme().clone();
         let view = window.viewport_size();
         const PAD: f32 = 16.0;
@@ -2391,7 +2720,14 @@ impl RenderOnce for ToastStack {
                 });
                 let card = surface(&t)
                     .occlude()
-                    .w(px(340.0))
+                    .w(px(self.width))
+                    .map(|d| match self.variant {
+                        ToastVariant::Surface => d,
+                        ToastVariant::Soft => d
+                            .bg(motion::mix(t.surface, ink, 0.14))
+                            .border_color(ink.opacity(0.4)),
+                        ToastVariant::Accent => d.border_l(px(4.0)).border_color(ink),
+                    })
                     .p(px(12.0))
                     .flex()
                     .items_start()
@@ -2425,7 +2761,14 @@ impl RenderOnce for ToastStack {
                         Rc::new(move |window, cx| dismiss_toast(key, window, cx)),
                     ));
                 let phase = if leaving { Phase::Exiting } else { Phase::Entering };
-                reveal(sub_id(&self.id, format!("toast-{key}")), phase, (from, 0.0), card)
+                panel_in(
+                    sub_id(&self.id, format!("toast-{key}")),
+                    phase,
+                    self.motion,
+                    (from, 0.0),
+                    Some(self.width),
+                    card,
+                )
             })
             .collect();
         let column = div()

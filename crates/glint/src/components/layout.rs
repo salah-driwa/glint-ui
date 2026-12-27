@@ -3,11 +3,16 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{AnimationExt as _, BoxShadow, ClickEvent, DragMoveEvent, Render, ScrollHandle, prelude::*};
+use gpui::{
+    AnimationElement, AnimationExt as _, BoxShadow, ClickEvent, Div, DragMoveEvent, Render, ScrollHandle,
+    Stateful, prelude::*,
+};
 
 use crate::components::button::{Button, ButtonVariant, Size};
 use crate::prelude::*;
 use crate::presence::presence;
+use crate::reveal::{Appear, Easing, Entrance, Motion, OnView, defaults, on_view};
+use crate::scroll::{Scrollbar, ScrollbarStyle};
 use crate::state::{keyed, sub_id, update};
 
 type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -23,6 +28,101 @@ fn faded(shadows: Vec<BoxShadow>, v: f32) -> Vec<BoxShadow> {
         .collect()
 }
 
+// ---------------------------------------------------------------- Entrances and scrolling
+
+/// Past this many, items arrive together, so a long list does not keep anyone waiting.
+const STAGGER_CAP: usize = 14;
+
+/// An [`Appear`] for item `index` of `count`; `None` follows the app-wide motion.
+pub(crate) fn appear(id: ElementId, motion: Option<Motion>, index: usize, count: usize) -> Appear {
+    let appear = Appear::new(id).index(index.min(STAGGER_CAP - 1), count.clamp(1, STAGGER_CAP));
+    match motion {
+        Some(motion) => appear.motion(motion),
+        None => appear,
+    }
+}
+
+/// How far item `ix` has arrived when the clock reads `t`. Nothing moves before it is `shown`.
+pub(crate) fn arrived(how: Motion, shown: bool, t: f32, ix: usize, count: usize) -> f32 {
+    if how.entrance == Entrance::None {
+        1.0
+    } else if shown {
+        let count = count.clamp(1, STAGGER_CAP);
+        how.progress(t, ix.min(count - 1), count)
+    } else {
+        0.0
+    }
+}
+
+/// Give `el` the entrance of item `ix`, on the clock of a component already watched by `view`.
+pub(crate) fn arrive<E: Styled + IntoElement + 'static>(
+    view: &OnView,
+    how: Motion,
+    part: impl std::fmt::Display,
+    ix: usize,
+    count: usize,
+    el: E,
+) -> AnimationElement<E> {
+    let shown = view.shown;
+    el.with_animation(
+        sub_id(&view.key, part),
+        how.animation(count.clamp(1, STAGGER_CAP)),
+        move |el, t| how.style(el, arrived(how, shown, t, ix, count)),
+    )
+}
+
+/// An icon that pops to size a moment after its surroundings arrive.
+pub(crate) fn pop_icon(
+    view: &OnView,
+    how: Motion,
+    part: impl std::fmt::Display,
+    name: SharedString,
+    size: f32,
+    color: Hsla,
+) -> AnyElement {
+    let shown = view.shown;
+    let clock = how.easing(Easing::Linear).delay(how.delay_ms + 140);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .with_animation(sub_id(&view.key, part), clock.animation(1), move |d, t| {
+            let v = motion::ease_out_back(arrived(clock, shown, t, 0, 1));
+            d.child(Icon::new(name.clone()).size(size * v.max(0.05)).color(color))
+        })
+        .into_any_element()
+}
+
+/// Cap `content` at `max_height`, scrolling under a [`Scrollbar`] past it.
+pub(crate) fn scroll_box(
+    id: &ElementId,
+    max_height: Option<f32>,
+    style: ScrollbarStyle,
+    content: Stateful<Div>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(height) = max_height else {
+        return content.into_any_element();
+    };
+    let handle = keyed(sub_id(id, "scroll-handle"), window, cx, ScrollHandle::new)
+        .read(cx)
+        .clone();
+    div()
+        .relative()
+        .w_full()
+        .child(
+            content
+                .max_h(px(height))
+                .overflow_y_scroll()
+                .track_scroll(&handle),
+        )
+        .child(Scrollbar::new(sub_id(id, "scrollbar"), &handle).style(style))
+        .into_any_element()
+}
+
 /// Stands in for the cursor while a handle is dragged; draws nothing.
 #[derive(Clone)]
 struct HandleDrag(ElementId);
@@ -35,6 +135,19 @@ impl Render for HandleDrag {
 
 // ---------------------------------------------------------------- Card
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CardVariant {
+    /// A border and a small shadow.
+    #[default]
+    Outlined,
+    /// No border, a deeper shadow.
+    Elevated,
+    /// A tinted fill.
+    Soft,
+    /// Nothing until the pointer is on it.
+    Ghost,
+}
+
 /// A surface for one thing. `.hoverable()` lifts it under the pointer.
 #[derive(IntoElement)]
 pub struct Card {
@@ -46,6 +159,12 @@ pub struct Card {
     width: Option<f32>,
     hoverable: bool,
     on_click: Option<Click>,
+    variant: CardVariant,
+    tone: Option<Tone>,
+    radius: Option<f32>,
+    padding: f32,
+    motion: Option<Motion>,
+    index: (usize, usize),
     children: Vec<AnyElement>,
 }
 
@@ -60,8 +179,48 @@ impl Card {
             width: None,
             hoverable: false,
             on_click: None,
+            variant: CardVariant::Outlined,
+            tone: None,
+            radius: None,
+            padding: 16.0,
+            motion: None,
+            index: (0, 1),
             children: Vec::new(),
         }
+    }
+
+    pub fn variant(mut self, variant: CardVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    /// Colour the border, the soft fill and the hover.
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = Some(tone);
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    /// Space inside the edges, in pixels.
+    pub fn padding(mut self, padding: f32) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    /// How it arrives when scrolled into view.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+
+    /// Arrive as item `index` of `count`, after the ones before it.
+    pub fn index(mut self, index: usize, count: usize) -> Self {
+        self.index = (index, count);
+        self
     }
 
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
@@ -148,11 +307,15 @@ impl RenderOnce for Card {
             .flex_col()
             .flex_none()
             .gap_3()
-            .p_4()
+            .p(px(self.padding))
             .when_some(self.width, |d, w| d.w(px(w)))
-            .rounded(px(t.radius + 4.0))
+            .rounded(px(self.radius.unwrap_or(t.radius + 4.0)))
             .border_1()
-            .bg(t.surface)
+            .bg(match self.variant {
+                CardVariant::Outlined | CardVariant::Elevated => t.surface,
+                CardVariant::Soft => self.tone.map_or(t.surface_raised, |tone| t.soft(tone)),
+                CardVariant::Ghost => t.surface.opacity(0.0),
+            })
             .when(has_head, |d| d.child(head))
             .children(self.children)
             .when_some(self.footer, |d, footer| {
@@ -167,11 +330,15 @@ impl RenderOnce for Card {
                     .on_click(move |event, window, cx| click(event, window, cx))
             });
 
-        let rest = t.border;
-        let over = motion::mix(t.border, t.accent, 0.55);
+        let accent = self.tone.map_or(t.accent, |tone| t.tone(tone));
+        let (rest, base) = match self.variant {
+            CardVariant::Outlined => (self.tone.map_or(t.border, |_| accent.opacity(0.4)), t.shadow_sm()),
+            CardVariant::Elevated => (t.border.opacity(0.0), t.shadow_md()),
+            CardVariant::Soft | CardVariant::Ghost => (t.border.opacity(0.0), Vec::new()),
+        };
+        let over = motion::mix(t.border, accent, 0.55);
         let lift = t.shadow_lg();
-        let base = t.shadow_sm();
-        card.with_spring(
+        let lifted = card.with_spring(
             sub_id(&self.id, "lift"),
             motion::spring(motion::SMOOTH, if hover { 1.0 } else { 0.0 }),
             move |card, v| {
@@ -180,7 +347,14 @@ impl RenderOnce for Card {
                     .border_color(motion::mix(rest, over, v))
                     .shadow(if v > 0.01 { faded(lift, v) } else { base })
             },
+        );
+        appear(
+            sub_id(&self.id, "appear"),
+            self.motion,
+            self.index.0,
+            self.index.1,
         )
+        .child(lifted)
     }
 }
 
@@ -194,6 +368,8 @@ pub struct Panel {
     icon: Option<SharedString>,
     action: Option<AnyElement>,
     collapsible: bool,
+    radius: Option<f32>,
+    motion: Option<Motion>,
     children: Vec<AnyElement>,
 }
 
@@ -205,8 +381,20 @@ impl Panel {
             icon: None,
             action: None,
             collapsible: false,
+            radius: None,
+            motion: None,
             children: Vec::new(),
         }
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
@@ -262,12 +450,12 @@ impl RenderOnce for Panel {
                     .on_click(move |_, _, cx| update(&folded, cx, |f| *f = !*f))
             });
 
-        div()
+        let panel = div()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
-            .rounded(px(t.radius))
+            .rounded(px(self.radius.unwrap_or(t.radius)))
             .border_1()
             .border_color(t.border)
             .bg(t.surface)
@@ -279,7 +467,8 @@ impl RenderOnce for Panel {
                     .into_any_element()
             } else {
                 body.into_any_element()
-            })
+            });
+        appear(sub_id(&self.id, "appear"), self.motion, 0, 1).child(panel)
     }
 }
 
@@ -464,6 +653,9 @@ pub struct BentoGrid {
     id: ElementId,
     cols: u16,
     row_height: f32,
+    gap: f32,
+    radius: Option<f32>,
+    motion: Option<Motion>,
     cells: Vec<BentoCell>,
 }
 
@@ -473,6 +665,9 @@ impl BentoGrid {
             id: id.into(),
             cols: 3,
             row_height: 130.0,
+            gap: 12.0,
+            radius: None,
+            motion: None,
             cells: Vec::new(),
         }
     }
@@ -487,6 +682,21 @@ impl BentoGrid {
         self
     }
 
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+
     pub fn cell(mut self, cell: BentoCell) -> Self {
         self.cells.push(cell);
         self
@@ -496,14 +706,24 @@ impl BentoGrid {
 impl RenderOnce for BentoGrid {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
-        const GAP: f32 = 12.0;
-        let mut grid = div().grid().grid_cols(self.cols).gap(px(GAP)).w_full();
+        let gap = self.gap;
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let count = self.cells.len();
+        let mut grid = div()
+            .relative()
+            .grid()
+            .grid_cols(self.cols)
+            .gap(px(gap))
+            .w_full()
+            .child(view.probe());
         for (ix, cell) in self.cells.into_iter().enumerate() {
             let id = sub_id(&self.id, format!("cell-{ix}"));
             let hovered = keyed(sub_id(&id, "hover"), window, cx, || false);
             let hover = *hovered.read(cx);
             let cols = cell.cols.min(self.cols);
-            let height = self.row_height * cell.rows as f32 + GAP * (cell.rows as f32 - 1.0);
+            let height = self.row_height * cell.rows as f32 + gap * (cell.rows as f32 - 1.0);
+            let span = cell.rows;
             let tile = div()
                 .id(id.clone())
                 .relative()
@@ -512,12 +732,11 @@ impl RenderOnce for BentoGrid {
                 .justify_end()
                 .gap_1()
                 .p_4()
-                .col_span(cols)
-                .row_span(cell.rows)
+                .w_full()
                 .h(px(height))
                 .min_w_0()
                 .overflow_hidden()
-                .rounded(px(t.radius + 6.0))
+                .rounded(px(self.radius.unwrap_or(t.radius + 6.0)))
                 .border_1()
                 .when_some(cell.content, |d, content| {
                     d.child(div().flex_1().min_h_0().overflow_hidden().child(content))
@@ -536,7 +755,7 @@ impl RenderOnce for BentoGrid {
             let (surface, raised) = (t.surface, t.surface_raised);
             let (border, accent) = (t.border, t.accent);
             let glow = t.glow(t.accent, 0.7);
-            grid = grid.child(tile.with_spring(
+            let tile = tile.with_spring(
                 sub_id(&id, "glow"),
                 motion::spring(motion::SMOOTH, if hover { 1.0 } else { 0.0 }),
                 move |tile, v| {
@@ -550,7 +769,17 @@ impl RenderOnce for BentoGrid {
                     .top(px(-2.0 * v))
                     .when(v > 0.01, |d| d.shadow(faded(glow, v)))
                 },
-            ));
+            );
+            // The wrapper takes the grid place, so it can move without disturbing the spring.
+            let slot = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .col_span(cols)
+                .row_span(span)
+                .child(tile);
+            grid = grid.child(arrive(&view, how, format!("tile-{ix}"), ix, count, slot));
         }
         grid
     }
@@ -627,6 +856,8 @@ pub struct Divider {
     dashed: bool,
     fade: bool,
     label: Option<SharedString>,
+    tone: Option<Tone>,
+    thickness: f32,
 }
 
 impl Divider {
@@ -636,6 +867,8 @@ impl Divider {
             dashed: false,
             fade: false,
             label: None,
+            tone: None,
+            thickness: 1.0,
         }
     }
 
@@ -661,32 +894,44 @@ impl Divider {
         self.label = Some(label.into());
         self
     }
+
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = Some(tone);
+        self
+    }
+
+    pub fn thickness(mut self, thickness: f32) -> Self {
+        self.thickness = thickness.max(1.0);
+        self
+    }
 }
 
 impl RenderOnce for Divider {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
+        let thickness = self.thickness;
+        let color = self.tone.map_or(t.border_strong, |tone| t.tone(tone));
         if self.vertical {
             return div()
                 .flex_none()
                 .h_full()
                 .min_h(px(16.0))
-                .border_l_1()
+                .border_l(px(thickness))
                 .when(self.dashed, |d| d.border_dashed())
-                .border_color(t.border_strong)
+                .border_color(color)
                 .into_any_element();
         }
-        let (fade, dashed, color) = (self.fade, self.dashed, t.border_strong);
+        let (fade, dashed) = (self.fade, self.dashed);
         let line = move |from: f32, to: f32| {
             let d = div().flex_1();
             if fade {
-                d.h(px(1.0)).bg(linear_gradient(
+                d.h(px(thickness)).bg(linear_gradient(
                     90.0,
                     linear_color_stop(color.opacity(from), 0.0),
                     linear_color_stop(color.opacity(to), 1.0),
                 ))
             } else {
-                d.border_t_1()
+                d.border_t(px(thickness))
                     .when(dashed, |d| d.border_dashed())
                     .border_color(color)
             }
@@ -889,6 +1134,10 @@ pub struct Accordion {
     items: Vec<AccordionItem>,
     multiple: bool,
     default_open: Vec<usize>,
+    separated: bool,
+    compact: bool,
+    radius: Option<f32>,
+    motion: Option<Motion>,
 }
 
 impl Accordion {
@@ -898,7 +1147,33 @@ impl Accordion {
             items: Vec::new(),
             multiple: false,
             default_open: Vec::new(),
+            separated: false,
+            compact: false,
+            radius: None,
+            motion: None,
         }
+    }
+
+    /// Each row in a box of its own.
+    pub fn separated(mut self, separated: bool) -> Self {
+        self.separated = separated;
+        self
+    }
+
+    /// Shorter rows.
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn item(mut self, item: AccordionItem) -> Self {
@@ -925,15 +1200,28 @@ impl RenderOnce for Accordion {
         let opened = state.read(cx).clone();
         let multiple = self.multiple;
 
+        let (separated, radius) = (self.separated, self.radius.unwrap_or(t.radius));
+        let height = if self.compact { 36.0 } else { 48.0 };
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let count = self.items.len();
         let mut list = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
-            .rounded(px(t.radius))
-            .border_1()
-            .border_color(t.border)
-            .bg(t.surface);
+            .child(view.probe())
+            .map(|d| {
+                if separated {
+                    d.gap_2()
+                } else {
+                    d.rounded(px(radius))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.surface)
+                }
+            });
         for (ix, item) in self.items.into_iter().enumerate() {
             let id = sub_id(&self.id, format!("item-{ix}"));
             let open = opened.contains(&ix);
@@ -972,8 +1260,8 @@ impl RenderOnce for Accordion {
                 .items_center()
                 .gap_3()
                 .px_4()
-                .min_h(px(48.0))
-                .py_2()
+                .min_h(px(height))
+                .py_1()
                 .cursor_pointer()
                 .when(hover, |d| d.bg(t.surface_raised))
                 .child(marker)
@@ -1017,27 +1305,35 @@ impl RenderOnce for Accordion {
                     })
                 });
 
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .when(ix > 0, |d| d.border_t_1().border_color(t.border))
-                    .child(head)
-                    .child(
-                        Collapsible::new(sub_id(&id, "body")).open(open).child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .px_4()
-                                .pt_1()
-                                .pb_4()
-                                .text_color(t.fg_muted)
-                                .children(item.children),
-                        ),
+            let row = div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .map(|d| {
+                    if separated {
+                        d.rounded(px(radius))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.surface)
+                    } else {
+                        d.when(ix > 0, |d| d.border_t_1().border_color(t.border))
+                    }
+                })
+                .child(head)
+                .child(
+                    Collapsible::new(sub_id(&id, "body")).open(open).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_4()
+                            .pt_1()
+                            .pb_4()
+                            .text_color(t.fg_muted)
+                            .children(item.children),
                     ),
-            );
+                );
+            list = list.child(arrive(&view, how, format!("row-{ix}"), ix, count, row));
         }
         list
     }
@@ -1157,9 +1453,6 @@ struct ScrollState {
     handle: ScrollHandle,
     /// Scroll range at the last frame, to repaint when it first becomes known.
     range: f32,
-    hover: bool,
-    /// Where on the thumb a drag took hold.
-    grab: f32,
 }
 
 /// Vertical scrolling with a slim thumb that widens under the pointer.
@@ -1169,6 +1462,7 @@ pub struct ScrollArea {
     height: Option<f32>,
     shadows: bool,
     fade: Option<Hsla>,
+    scrollbar: ScrollbarStyle,
     children: Vec<AnyElement>,
 }
 
@@ -1179,8 +1473,15 @@ impl ScrollArea {
             height: None,
             shadows: false,
             fade: None,
+            scrollbar: ScrollbarStyle::default().width(5.0).hover_width(9.0),
             children: Vec::new(),
         }
+    }
+
+    /// How the scrollbar looks.
+    pub fn scrollbar(mut self, style: ScrollbarStyle) -> Self {
+        self.scrollbar = style;
+        self
     }
 
     /// Without a height the area fills its parent.
@@ -1224,22 +1525,11 @@ impl RenderOnce for ScrollArea {
         let state = keyed(sub_id(&self.id, "scroll"), window, cx, || ScrollState {
             handle: ScrollHandle::new(),
             range: 0.0,
-            hover: false,
-            grab: 0.0,
         });
-        let (handle, hover) = {
-            let s = state.read(cx);
-            (s.handle.clone(), s.hover)
-        };
-        let view = handle.bounds().size.height.as_f32();
+        let handle = state.read(cx).handle.clone();
         let range = handle.max_offset().y.as_f32().max(0.0);
         let scrolled = (-handle.offset().y.as_f32()).clamp(0.0, range);
-        let scrollable = range > 0.5 && view > 0.0;
-        let thumb = (view * view / (view + range).max(1.0)).max(28.0).min(view);
-        let travel = (view - thumb).max(1.0);
-        let thumb_top = travel * scrolled / range.max(1.0);
         let fade = self.fade.unwrap_or(t.surface);
-        let drag_id = self.id.clone();
 
         let watch = {
             let state = state.clone();
@@ -1273,34 +1563,7 @@ impl RenderOnce for ScrollArea {
                 ))
         };
 
-        let grab_state = state.clone();
-        let hover_state = state.clone();
-        let move_state = state.clone();
-        let thumb_bar = div()
-            .id(sub_id(&self.id, "thumb"))
-            .absolute()
-            .right(px(2.0))
-            .top(px(thumb_top))
-            .h(px(thumb))
-            .rounded_full()
-            .on_drag(HandleDrag(self.id.clone()), move |drag, offset, _, cx| {
-                update(&grab_state, cx, |s| s.grab = offset.y.as_f32());
-                cx.new(|_| drag.clone())
-            })
-            .with_spring(
-                sub_id(&self.id, "thumb-width"),
-                motion::spring(motion::SNAPPY, if hover { 1.0 } else { 0.0 }),
-                {
-                    let color = t.fg_subtle;
-                    move |d, v| {
-                        let v = v.clamp(0.0, 1.0);
-                        d.w(px(4.0 + 4.0 * v)).bg(color.opacity(0.35 + 0.35 * v))
-                    }
-                },
-            );
-
         div()
-            .id(sub_id(&self.id, "frame"))
             .relative()
             .w_full()
             .map(|d| match self.height {
@@ -1322,23 +1585,7 @@ impl RenderOnce for ScrollArea {
             .when(self.shadows && range - scrolled > 0.5, |d| {
                 d.child(edge(false, ((range - scrolled) / 24.0).min(1.0)))
             })
-            .when(scrollable, |d| d.child(thumb_bar))
-            .on_hover(move |over, _, cx| {
-                let over = *over;
-                update(&hover_state, cx, |s| s.hover = over);
-            })
-            .on_drag_move::<HandleDrag>(move |e: &DragMoveEvent<HandleDrag>, _, cx| {
-                if e.drag(cx).0 != drag_id {
-                    return;
-                }
-                let y = e.event.position.y.as_f32() - e.bounds.origin.y.as_f32();
-                let grab = move_state.read(cx).grab;
-                let ratio = ((y - grab) / travel).clamp(0.0, 1.0);
-                update(&move_state, cx, |s| {
-                    let x = s.handle.offset().x;
-                    s.handle.set_offset(point(x, px(-ratio * range)));
-                });
-            })
+            .child(Scrollbar::new(sub_id(&self.id, "scrollbar"), &handle).style(self.scrollbar))
     }
 }
 

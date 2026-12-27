@@ -7,8 +7,10 @@ use gpui::{AnimationExt as _, Div};
 
 use crate::components::button::Size;
 use crate::components::charts::draw::{self, canvas_of, dims, pt};
+use crate::components::layout::{appear, arrive, arrived, pop_icon};
 use crate::prelude::*;
 use crate::presence::presence;
+use crate::reveal::{Entrance, Motion, defaults, on_view};
 use crate::state::sub_id;
 
 fn tone_icon(tone: Tone) -> &'static str {
@@ -20,9 +22,56 @@ fn tone_icon(tone: Tone) -> &'static str {
     }
 }
 
+type Grown = Rc<dyn Fn(Div, f32) -> Div>;
+
+/// Draw `value` into `base`: from zero when first scrolled into view, then springing to each
+/// new value. `draw` is given the share to show.
+fn grow(
+    id: &ElementId,
+    motion: Option<Motion>,
+    value: f32,
+    base: Div,
+    draw: Grown,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let how = motion.unwrap_or_else(|| defaults(cx));
+    let view = on_view(id, window, cx);
+    let shown = view.shown;
+    let spring_id = sub_id(id, "value");
+    base.relative()
+        .child(view.probe())
+        .child(
+            div()
+                .size_full()
+                .with_animation(view.key.clone(), how.animation(1), move |d, t| {
+                    let p = arrived(how, shown, t, 0, 1);
+                    let draw = draw.clone();
+                    d.child(div().size_full().with_spring(
+                        spring_id.clone(),
+                        motion::spring(motion::GENTLE, value),
+                        move |d, v| draw(d, v * p),
+                    ))
+                }),
+        )
+}
+
 // ---------------------------------------------------------------------------
 // Alert and callout
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AlertVariant {
+    /// A tinted fill and border.
+    #[default]
+    Soft,
+    /// Filled with the tone.
+    Solid,
+    /// A border only.
+    Outline,
+    /// A coloured spine on a plain surface.
+    Accent,
+}
 
 /// A boxed message with an icon, optionally dismissible.
 #[derive(IntoElement)]
@@ -34,6 +83,10 @@ pub struct Alert {
     icon: Option<SharedString>,
     action: Option<AnyElement>,
     on_close: Option<Handler>,
+    variant: AlertVariant,
+    radius: Option<f32>,
+    compact: bool,
+    motion: Option<Motion>,
 }
 
 impl Alert {
@@ -46,11 +99,36 @@ impl Alert {
             icon: None,
             action: None,
             on_close: None,
+            variant: AlertVariant::Soft,
+            radius: None,
+            compact: false,
+            motion: None,
         }
     }
 
     pub fn tone(mut self, tone: Tone) -> Self {
         self.tone = tone;
+        self
+    }
+
+    pub fn variant(mut self, variant: AlertVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    /// Less space inside.
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
         self
     }
 
@@ -76,22 +154,42 @@ impl Alert {
 }
 
 impl RenderOnce for Alert {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let color = t.tone(self.tone);
         let icon = self.icon.unwrap_or_else(|| tone_icon(self.tone).into());
         let close_id = sub_id(&self.id, "close");
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let solid = self.variant == AlertVariant::Solid;
+        let (ink, mark) = if solid {
+            (t.accent_fg, t.accent_fg)
+        } else {
+            (t.fg, color)
+        };
+        let muted = if solid {
+            t.accent_fg.opacity(0.85)
+        } else {
+            t.fg_muted
+        };
         let body = div()
+            .relative()
             .flex()
             .w_full()
             .items_start()
             .gap(px(10.0))
-            .p(px(12.0))
-            .rounded(px(t.radius))
+            .p(px(if self.compact { 8.0 } else { 12.0 }))
+            .rounded(px(self.radius.unwrap_or(t.radius)))
             .border_1()
-            .border_color(color.opacity(0.35))
-            .bg(t.soft(self.tone))
-            .child(Icon::new(icon).size(17.0).color(color))
+            .text_color(ink)
+            .map(|d| match self.variant {
+                AlertVariant::Soft => d.border_color(color.opacity(0.35)).bg(t.soft(self.tone)),
+                AlertVariant::Solid => d.border_color(color).bg(color),
+                AlertVariant::Outline => d.border_color(color.opacity(0.7)),
+                AlertVariant::Accent => d.border_color(t.border).border_l(px(4.0)).bg(t.surface),
+            })
+            .child(view.probe())
+            .child(pop_icon(&view, how, "icon", icon, 17.0, mark))
             .child(
                 div()
                     .flex_1()
@@ -101,7 +199,7 @@ impl RenderOnce for Alert {
                     .gap(px(2.0))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title))
                     .when_some(self.description, |d, text| {
-                        d.child(div().text_color(t.fg_muted).child(text))
+                        d.child(div().text_color(muted).child(text))
                     }),
             )
             .when_some(self.action, |d, action| d.child(action))
@@ -113,11 +211,11 @@ impl RenderOnce for Alert {
                         .rounded(px(5.0))
                         .cursor_pointer()
                         .hover(|s| s.bg(color.opacity(0.18)))
-                        .child(Icon::new("x").size(14.0).color(t.fg_muted))
+                        .child(Icon::new("x").size(14.0).color(muted))
                         .on_click(move |_, window, cx| close(window, cx)),
                 )
             });
-        motion::enter(self.id, (0.0, -8.0), motion::SLOW, body)
+        arrive(&view, how, "in", 0, 1, body)
     }
 }
 
@@ -127,6 +225,7 @@ pub struct Callout {
     tone: Tone,
     title: Option<SharedString>,
     icon: Option<SharedString>,
+    arrival: Option<(ElementId, Option<Motion>)>,
     children: Vec<AnyElement>,
 }
 
@@ -136,8 +235,21 @@ impl Callout {
             tone,
             title: None,
             icon: None,
+            arrival: None,
             children: Vec::new(),
         }
+    }
+
+    /// Play an entrance, following the app-wide motion. Callouts have none without an id.
+    pub fn animated(mut self, id: impl Into<ElementId>) -> Self {
+        self.arrival = Some((id.into(), None));
+        self
+    }
+
+    /// Play this entrance.
+    pub fn motion(mut self, id: impl Into<ElementId>, motion: Motion) -> Self {
+        self.arrival = Some((id.into(), Some(motion)));
+        self
     }
 
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
@@ -162,7 +274,7 @@ impl RenderOnce for Callout {
         let t = cx.theme().clone();
         let color = t.tone(self.tone);
         let icon = self.icon.unwrap_or_else(|| tone_icon(self.tone).into());
-        div()
+        let note = div()
             .flex()
             .w_full()
             .rounded(px(t.radius))
@@ -190,7 +302,11 @@ impl RenderOnce for Callout {
                         )
                     })
                     .children(self.children),
-            )
+            );
+        match self.arrival {
+            Some((id, motion)) => appear(id, motion, 0, 1).child(note).into_any_element(),
+            None => note.into_any_element(),
+        }
     }
 }
 
@@ -209,6 +325,9 @@ pub struct Progress {
     show_value: bool,
     striped: bool,
     indeterminate: bool,
+    radius: Option<f32>,
+    thickness: Option<f32>,
+    motion: Option<Motion>,
 }
 
 impl Progress {
@@ -222,6 +341,9 @@ impl Progress {
             show_value: false,
             striped: false,
             indeterminate: false,
+            radius: None,
+            thickness: None,
+            motion: None,
         }
     }
 
@@ -252,6 +374,23 @@ impl Progress {
 
     pub fn striped(mut self, striped: bool) -> Self {
         self.striped = striped;
+        self
+    }
+
+    /// Corner radius; a pill without one.
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    /// An exact height, over the one `size` gives.
+    pub fn thickness(mut self, thickness: f32) -> Self {
+        self.thickness = Some(thickness);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
         self
     }
 
@@ -290,19 +429,20 @@ fn stripes(phase: f32) -> impl IntoElement {
 }
 
 impl RenderOnce for Progress {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let color = t.tone(self.tone);
-        let height = match self.size {
+        let height = self.thickness.unwrap_or(match self.size {
             Size::Sm => 4.0,
             Size::Md => 8.0,
             Size::Lg => 14.0,
-        };
+        });
+        let radius = self.radius.unwrap_or(height / 2.0).min(height / 2.0);
         let track = div()
             .relative()
             .w_full()
             .h(px(height))
-            .rounded_full()
+            .rounded(px(radius))
             .bg(t.surface_raised);
         let striped = self.striped;
         let track = if self.indeterminate {
@@ -311,7 +451,7 @@ impl RenderOnce for Progress {
                     .absolute()
                     .top_0()
                     .h_full()
-                    .rounded_full()
+                    .rounded(px(radius))
                     .bg(color)
                     .with_animation(sub_id(&self.id, "loop"), motion::looping(1400), |d, p| {
                         let start = lerp(-0.4, 1.0, motion::ease_in_out_cubic(p));
@@ -322,22 +462,19 @@ impl RenderOnce for Progress {
             )
         } else {
             let stripe_id = sub_id(&self.id, "stripes");
-            track.child(div().h_full().with_spring(
-                sub_id(&self.id, "fill"),
-                motion::spring(motion::GENTLE, self.value).from(0.0),
-                move |d, v| {
-                    let d = d.w(relative(v.clamp(0.0, 1.0))).rounded_full().bg(color);
-                    if striped {
-                        d.child(
-                            div()
-                                .size_full()
-                                .with_animation(stripe_id, motion::looping(700), |d, p| d.child(stripes(p))),
-                        )
-                    } else {
-                        d
-                    }
-                },
-            ))
+            let fill: Grown = Rc::new(move |d, v| {
+                let d = d.w(relative(v.clamp(0.0, 1.0))).rounded(px(radius)).bg(color);
+                if striped {
+                    d.child(div().size_full().with_animation(
+                        stripe_id.clone(),
+                        motion::looping(700),
+                        |d, p| d.child(stripes(p)),
+                    ))
+                } else {
+                    d
+                }
+            });
+            grow(&self.id, self.motion, self.value, track, fill, window, cx)
         };
         let value = (!self.indeterminate && self.show_value)
             .then(|| SharedString::from(format!("{:.0}%", self.value * 100.0)));
@@ -386,6 +523,8 @@ pub struct RingProgress {
     diameter: f32,
     thickness: f32,
     label: Option<SharedString>,
+    track: bool,
+    motion: Option<Motion>,
 }
 
 impl RingProgress {
@@ -397,6 +536,8 @@ impl RingProgress {
             diameter: 96.0,
             thickness: 9.0,
             label: None,
+            track: true,
+            motion: None,
         }
     }
 
@@ -424,49 +565,57 @@ impl RingProgress {
         self.label = Some(label.into());
         self
     }
+
+    /// Show the unfilled part of the ring.
+    pub fn track(mut self, track: bool) -> Self {
+        self.track = track;
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
 }
 
 impl RenderOnce for RingProgress {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let color = t.tone(self.tone);
-        let track = t.surface_raised;
-        let (diameter, thickness) = (self.diameter, self.thickness);
-        div()
-            .relative()
-            .flex_none()
-            .size(px(diameter))
-            .child(div().size_full().with_spring(
-                self.id,
-                motion::spring(motion::GENTLE, self.value).from(0.0),
-                move |d, v| {
-                    d.child(canvas_of(move |b, window, _| {
-                        let c = b.center();
-                        let r = (diameter - thickness) / 2.0;
-                        let half = thickness / 2.0;
+        let track = self.track.then_some(t.surface_raised);
+        let (diameter, thickness, label) = (self.diameter, self.thickness, self.label);
+        let ring: Grown = Rc::new(move |d, v| {
+            d.relative()
+                .child(canvas_of(move |b, window, _| {
+                    let c = b.center();
+                    let r = (diameter - thickness) / 2.0;
+                    let half = thickness / 2.0;
+                    if let Some(track) = track {
                         draw::sector(window, c, (r - half, r + half), (0.0, TAU), track);
-                        draw::round_arc(
-                            window,
-                            c,
-                            r,
-                            thickness,
-                            (0.0, v.clamp(0.0, 1.0) * TAU * 0.999),
-                            color,
-                        );
-                    }))
-                },
-            ))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(arc_caption(self.value, self.label, diameter, &t)),
-            )
+                    }
+                    draw::round_arc(
+                        window,
+                        c,
+                        r,
+                        thickness,
+                        (0.0, v.clamp(0.0, 1.0) * TAU * 0.999),
+                        color,
+                    );
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(arc_caption(v.clamp(0.0, 1.0), label.clone(), diameter, &t)),
+                )
+        });
+        let base = div().flex_none().size(px(diameter));
+        grow(&self.id, self.motion, self.value, base, ring, window, cx)
     }
 }
 
@@ -477,7 +626,9 @@ pub struct SemiCircleProgress {
     value: f32,
     tone: Tone,
     width: f32,
+    thickness: Option<f32>,
     label: Option<SharedString>,
+    motion: Option<Motion>,
 }
 
 impl SemiCircleProgress {
@@ -487,7 +638,9 @@ impl SemiCircleProgress {
             value: 0.0,
             tone: Tone::Accent,
             width: 160.0,
+            thickness: None,
             label: None,
+            motion: None,
         }
     }
 
@@ -510,51 +663,55 @@ impl SemiCircleProgress {
         self.label = Some(label.into());
         self
     }
+
+    pub fn thickness(mut self, thickness: f32) -> Self {
+        self.thickness = Some(thickness);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
 }
 
 impl RenderOnce for SemiCircleProgress {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let color = t.tone(self.tone);
         let track = t.surface_raised;
-        let width = self.width;
-        let thickness = width * 0.09;
+        let (width, label) = (self.width, self.label);
+        let thickness = self.thickness.unwrap_or(width * 0.09);
         let height = width / 2.0 + thickness / 2.0;
-        div()
-            .relative()
-            .flex_none()
-            .w(px(width))
-            .h(px(height))
-            .child(div().size_full().with_spring(
-                self.id,
-                motion::spring(motion::GENTLE, self.value).from(0.0),
-                move |d, v| {
-                    d.child(canvas_of(move |b, window, _| {
-                        let c = pt(b, width / 2.0, width / 2.0);
-                        let r = (width - thickness) / 2.0;
-                        let from = -PI / 2.0;
-                        draw::round_arc(window, c, r, thickness, (from, PI / 2.0), track);
-                        draw::round_arc(
-                            window,
-                            c,
-                            r,
-                            thickness,
-                            (from, from + PI * v.clamp(0.0, 1.0)),
-                            color,
-                        );
-                    }))
-                },
-            ))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .flex()
-                    .justify_center()
-                    .child(arc_caption(self.value, self.label, width, &t)),
-            )
+        let arc: Grown = Rc::new(move |d, v| {
+            d.relative()
+                .child(canvas_of(move |b, window, _| {
+                    let c = pt(b, width / 2.0, width / 2.0);
+                    let r = (width - thickness) / 2.0;
+                    let from = -PI / 2.0;
+                    draw::round_arc(window, c, r, thickness, (from, PI / 2.0), track);
+                    draw::round_arc(
+                        window,
+                        c,
+                        r,
+                        thickness,
+                        (from, from + PI * v.clamp(0.0, 1.0)),
+                        color,
+                    );
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .justify_center()
+                        .child(arc_caption(v.clamp(0.0, 1.0), label.clone(), width, &t)),
+                )
+        });
+        let base = div().flex_none().w(px(width)).h(px(height));
+        grow(&self.id, self.motion, self.value, base, arc, window, cx)
     }
 }
 
@@ -567,6 +724,11 @@ pub struct Meter {
     warn: f32,
     danger: f32,
     label: Option<SharedString>,
+    height: f32,
+    gap: f32,
+    radius: f32,
+    tone: Option<Tone>,
+    motion: Option<Motion>,
 }
 
 impl Meter {
@@ -578,6 +740,11 @@ impl Meter {
             warn: 0.65,
             danger: 0.85,
             label: None,
+            height: 16.0,
+            gap: 3.0,
+            radius: 2.0,
+            tone: None,
+            motion: None,
         }
     }
 
@@ -602,13 +769,73 @@ impl Meter {
         self.label = Some(label.into());
         self
     }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// Space between segments.
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    /// One colour for every segment, instead of the thresholds.
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = Some(tone);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
 }
 
 impl RenderOnce for Meter {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let (segments, warn, danger) = (self.segments, self.warn, self.danger);
-        let (good, mid, bad, off) = (t.success, t.warning, t.danger, t.surface_raised);
+        let single = self.tone.map(|tone| t.tone(tone));
+        let (good, mid, bad, off) = (
+            single.unwrap_or(t.success),
+            single.unwrap_or(t.warning),
+            single.unwrap_or(t.danger),
+            t.surface_raised,
+        );
+        let (height, gap, radius) = (self.height, self.gap, self.radius);
+        let cells: Grown = Rc::new(move |d, v| {
+            d.flex().gap(px(gap)).children((0..segments).map(|i| {
+                let at = (i as f32 + 0.5) / segments as f32;
+                let lit = if at >= danger {
+                    bad
+                } else if at >= warn {
+                    mid
+                } else {
+                    good
+                };
+                div()
+                    .flex_1()
+                    .h(px(height))
+                    .rounded(px(radius))
+                    .bg(if at <= v { lit } else { off })
+            }))
+        });
+        let bar = grow(
+            &self.id,
+            self.motion,
+            self.value,
+            div().w_full(),
+            cells,
+            window,
+            cx,
+        );
         div()
             .flex()
             .flex_col()
@@ -628,27 +855,7 @@ impl RenderOnce for Meter {
                         ),
                 )
             })
-            .child(div().w_full().with_spring(
-                self.id,
-                motion::spring(motion::GENTLE, self.value).from(0.0),
-                move |d, v| {
-                    d.flex().gap(px(3.0)).children((0..segments).map(|i| {
-                        let at = (i as f32 + 0.5) / segments as f32;
-                        let lit = if at >= danger {
-                            bad
-                        } else if at >= warn {
-                            mid
-                        } else {
-                            good
-                        };
-                        div()
-                            .flex_1()
-                            .h(px(16.0))
-                            .rounded(px(2.0))
-                            .bg(if at <= v { lit } else { off })
-                    }))
-                },
-            ))
+            .child(bar)
     }
 }
 
@@ -968,6 +1175,10 @@ pub struct EmptyState {
     title: SharedString,
     description: Option<SharedString>,
     action: Option<AnyElement>,
+    bordered: bool,
+    size: Size,
+    tone: Tone,
+    motion: Option<Motion>,
 }
 
 impl EmptyState {
@@ -978,7 +1189,32 @@ impl EmptyState {
             title: title.into(),
             description: None,
             action: None,
+            bordered: true,
+            size: Size::Md,
+            tone: Tone::Neutral,
+            motion: None,
         }
+    }
+
+    pub fn bordered(mut self, bordered: bool) -> Self {
+        self.bordered = bordered;
+        self
+    }
+
+    pub fn size(mut self, size: Size) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// The colour of the icon and its disc.
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
@@ -998,35 +1234,60 @@ impl EmptyState {
 }
 
 impl RenderOnce for EmptyState {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
-        let body = div()
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let (pad, disc, glyph) = match self.size {
+            Size::Sm => (16.0, 40.0, 19.0),
+            Size::Md => (28.0, 52.0, 24.0),
+            Size::Lg => (44.0, 72.0, 34.0),
+        };
+        let back = if self.tone == Tone::Neutral {
+            t.surface_raised
+        } else {
+            t.soft(self.tone)
+        };
+        let mark = pop_icon(&view, how, "icon", self.icon, glyph, t.tone(self.tone));
+        let mut parts: Vec<AnyElement> = vec![
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(disc))
+                .rounded_full()
+                .bg(back)
+                .child(mark)
+                .into_any_element(),
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.title)
+                .into_any_element(),
+        ];
+        if let Some(text) = self.description {
+            parts.push(div().text_color(t.fg_muted).child(text).into_any_element());
+        }
+        if let Some(action) = self.action {
+            parts.push(div().pt(px(6.0)).child(action).into_any_element());
+        }
+        let count = parts.len();
+        div()
+            .relative()
             .flex()
             .flex_col()
             .items_center()
             .gap(px(8.0))
-            .p(px(28.0))
+            .p(px(pad))
             .w_full()
             .rounded(px(t.radius))
-            .border_1()
-            .border_dashed()
-            .border_color(t.border_strong)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(52.0))
-                    .rounded_full()
-                    .bg(t.surface_raised)
-                    .child(Icon::new(self.icon).size(24.0).color(t.fg_muted)),
-            )
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title))
-            .when_some(self.description, |d, text| {
-                d.child(div().text_color(t.fg_muted).child(text))
+            .when(self.bordered, |d| {
+                d.border_1().border_dashed().border_color(t.border_strong)
             })
-            .when_some(self.action, |d, action| d.child(div().pt(px(6.0)).child(action)));
-        motion::enter(self.id, (0.0, 10.0), motion::SLOW, body)
+            .child(view.probe())
+            .children(parts.into_iter().enumerate().map(|(ix, part)| {
+                let wrap = div().relative().flex().flex_col().items_center().child(part);
+                arrive(&view, how, format!("part-{ix}"), ix, count, wrap)
+            }))
     }
 }
 
@@ -1038,6 +1299,8 @@ pub struct ResultView {
     title: SharedString,
     description: Option<SharedString>,
     action: Option<AnyElement>,
+    diameter: f32,
+    motion: Option<Motion>,
 }
 
 impl ResultView {
@@ -1049,6 +1312,8 @@ impl ResultView {
             title: title.into(),
             description: None,
             action: None,
+            diameter: 72.0,
+            motion: None,
         }
     }
 
@@ -1059,6 +1324,18 @@ impl ResultView {
 
     pub fn action(mut self, action: impl IntoElement) -> Self {
         self.action = Some(action.into_any_element());
+        self
+    }
+
+    /// The size of the mark.
+    pub fn diameter(mut self, diameter: f32) -> Self {
+        self.diameter = diameter;
+        self
+    }
+
+    /// How the words arrive; the mark takes its speed from the duration too.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
         self
     }
 }
@@ -1079,22 +1356,40 @@ fn draw_strokes(window: &mut Window, strokes: &[[Point<Pixels>; 2]], t: f32, wid
 }
 
 impl RenderOnce for ResultView {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let shown = view.shown;
+        let still = how.entrance == Entrance::None;
+        let diameter = self.diameter;
         let tone = self.tone;
         let color = t.tone(tone);
         let soft = t.soft(tone);
-        let mark = div().flex_none().size(px(72.0)).with_animation(
-            sub_id(&self.id, "mark"),
-            motion::linear(900),
+        let mark = div().flex_none().size(px(diameter)).with_animation(
+            sub_id(&view.key, "mark"),
+            motion::linear(how.duration_ms.max(1) * 3 / 2),
             move |d, p| {
+                let p = if still {
+                    1.0
+                } else if shown {
+                    p
+                } else {
+                    0.0
+                };
                 d.child(canvas_of(move |b, window, _| {
+                    let k = diameter / 72.0;
                     let c = b.center();
                     let ring = motion::ease_out_cubic(p / 0.55);
                     let pen = motion::ease_out_cubic((p - 0.4) / 0.6);
-                    draw::disc(window, c, 34.0 * motion::ease_out_back((p / 0.5).min(1.0)), soft);
-                    draw::round_arc(window, c, 33.0, 3.0, (0.0, ring * TAU * 0.999), color);
-                    let at = |x: f32, y: f32| point(c.x + px(x), c.y + px(y));
+                    draw::disc(
+                        window,
+                        c,
+                        34.0 * k * motion::ease_out_back((p / 0.5).min(1.0)),
+                        soft,
+                    );
+                    draw::round_arc(window, c, 33.0 * k, 3.0 * k, (0.0, ring * TAU * 0.999), color);
+                    let at = |x: f32, y: f32| point(c.x + px(x * k), c.y + px(y * k));
                     let strokes: Vec<[Point<Pixels>; 2]> = match tone {
                         Tone::Success => {
                             vec![[at(-14.0, 1.0), at(-4.0, 11.0)], [at(-4.0, 11.0), at(15.0, -9.0)]]
@@ -1106,27 +1401,39 @@ impl RenderOnce for ResultView {
                         Tone::Warning => vec![[at(0.0, -15.0), at(0.0, 4.0)], [at(0.0, 13.0), at(0.0, 13.2)]],
                         _ => vec![[at(0.0, -13.0), at(0.0, -12.8)], [at(0.0, -3.0), at(0.0, 14.0)]],
                     };
-                    draw_strokes(window, &strokes, pen, 4.5, color);
+                    draw_strokes(window, &strokes, pen, 4.5 * k, color);
                 }))
             },
         );
+        let mut parts: Vec<AnyElement> = vec![
+            div()
+                .text_size(px(18.0))
+                .font_weight(FontWeight::BOLD)
+                .child(self.title)
+                .into_any_element(),
+        ];
+        if let Some(text) = self.description {
+            parts.push(div().text_color(t.fg_muted).child(text).into_any_element());
+        }
+        if let Some(action) = self.action {
+            parts.push(div().pt(px(6.0)).child(action).into_any_element());
+        }
+        // The words follow once the mark is mostly drawn.
+        let words = how.delay(how.delay_ms + how.duration_ms / 2).stagger(90);
+        let count = parts.len();
         div()
+            .relative()
             .flex()
             .flex_col()
             .items_center()
             .gap(px(10.0))
             .p(px(20.0))
+            .child(view.probe())
             .child(mark)
-            .child(
-                div()
-                    .text_size(px(18.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child(self.title),
-            )
-            .when_some(self.description, |d, text| {
-                d.child(div().text_color(t.fg_muted).child(text))
-            })
-            .when_some(self.action, |d, action| d.child(div().pt(px(6.0)).child(action)))
+            .children(parts.into_iter().enumerate().map(|(ix, part)| {
+                let wrap = div().relative().flex().flex_col().items_center().child(part);
+                arrive(&view, words, format!("part-{ix}"), ix, count, wrap)
+            }))
     }
 }
 
@@ -1143,6 +1450,7 @@ pub struct MultiStepLoader {
     id: ElementId,
     steps: Vec<SharedString>,
     current: usize,
+    motion: Option<Motion>,
 }
 
 impl MultiStepLoader {
@@ -1151,7 +1459,13 @@ impl MultiStepLoader {
             id: id.into(),
             steps: steps.into_iter().map(Into::into).collect(),
             current: 0,
+            motion: None,
         }
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn current(mut self, current: usize) -> Self {
@@ -1168,7 +1482,8 @@ impl RenderOnce for MultiStepLoader {
         let steps = self.steps;
         let id = self.id.clone();
         let visible = 5.0;
-        div()
+        let arrival = appear(sub_id(&self.id, "appear"), self.motion, 0, 1);
+        let window_of_steps = div()
             .relative()
             .w_full()
             .h(px(STEP * visible))
@@ -1206,7 +1521,8 @@ impl RenderOnce for MultiStepLoader {
                                 .child(step)
                         }))
                 },
-            ))
+            ));
+        arrival.child(window_of_steps)
     }
 }
 
@@ -1276,6 +1592,7 @@ pub struct LiquidGauge {
     value: f32,
     tone: Tone,
     diameter: f32,
+    motion: Option<Motion>,
 }
 
 impl LiquidGauge {
@@ -1285,6 +1602,7 @@ impl LiquidGauge {
             value: 0.0,
             tone: Tone::Info,
             diameter: 120.0,
+            motion: None,
         }
     }
 
@@ -1300,6 +1618,11 @@ impl LiquidGauge {
 
     pub fn diameter(mut self, diameter: f32) -> Self {
         self.diameter = diameter;
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
         self
     }
 }
@@ -1324,49 +1647,44 @@ fn wave(window: &mut Window, c: Point<Pixels>, r: f32, level: f32, shift: f32, c
 }
 
 impl RenderOnce for LiquidGauge {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let color = t.tone(self.tone);
         let back = t.surface_raised;
         let diameter = self.diameter;
         let wave_id = sub_id(&self.id, "wave");
-        div()
-            .relative()
-            .flex_none()
-            .size(px(diameter))
-            .child(div().size_full().with_spring(
-                self.id,
-                motion::spring(motion::GENTLE, self.value).from(0.0),
-                move |d, level| {
-                    let level = level.clamp(0.0, 1.0);
-                    d.child(
-                        div()
-                            .size_full()
-                            .with_animation(wave_id, motion::looping(2200), move |d, p| {
-                                d.child(canvas_of(move |b, window, _| {
-                                    let c = b.center();
-                                    let r = diameter / 2.0;
-                                    draw::disc(window, c, r, back);
-                                    wave(window, c, r - 5.0, level, p * 2.0 + 0.8, color.opacity(0.45));
-                                    wave(window, c, r - 5.0, level, -p * 2.0, color.opacity(0.85));
-                                    draw::sector(window, c, (r - 2.5, r), (0.0, TAU), color);
-                                }))
-                            }),
-                    )
-                },
-            ))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(diameter * 0.2))
-                    .font_weight(FontWeight::BOLD)
-                    .child(format!("{:.0}%", self.value * 100.0)),
-            )
+        let vessel: Grown = Rc::new(move |d, level| {
+            let level = level.clamp(0.0, 1.0);
+            d.relative()
+                .child(div().size_full().with_animation(
+                    wave_id.clone(),
+                    motion::looping(2200),
+                    move |d, p| {
+                        d.child(canvas_of(move |b, window, _| {
+                            let c = b.center();
+                            let r = diameter / 2.0;
+                            draw::disc(window, c, r, back);
+                            wave(window, c, r - 5.0, level, p * 2.0 + 0.8, color.opacity(0.45));
+                            wave(window, c, r - 5.0, level, -p * 2.0, color.opacity(0.85));
+                            draw::sector(window, c, (r - 2.5, r), (0.0, TAU), color);
+                        }))
+                    },
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(diameter * 0.2))
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("{:.0}%", level * 100.0)),
+                )
+        });
+        let base = div().flex_none().size(px(diameter));
+        grow(&self.id, self.motion, self.value, base, vessel, window, cx)
     }
 }

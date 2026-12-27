@@ -10,9 +10,13 @@ use gpui::{
 };
 
 use crate::components::button::{Button, ButtonVariant, Size};
-use crate::components::layout::{Card, Collapsible};
+use crate::components::layout::{
+    Card, CardVariant, Collapsible, appear, arrive, arrived, pop_icon, scroll_box,
+};
 use crate::input::{Input, text_state};
 use crate::prelude::*;
+use crate::reveal::{Motion, defaults, on_view};
+use crate::scroll::{Scrollbar, ScrollbarStyle};
 use crate::state::{Handler, keyed, sub_id, update};
 
 type Draw = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement + 'static>;
@@ -36,6 +40,25 @@ fn tick(on: bool, partial: bool, t: &Theme) -> gpui::Div {
                     .color(t.accent_fg),
             )
         })
+}
+
+/// How tightly rows are packed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Density {
+    Compact,
+    #[default]
+    Cozy,
+    Comfortable,
+}
+
+impl Density {
+    fn pick(self, compact: f32, cozy: f32, comfortable: f32) -> f32 {
+        match self {
+            Density::Compact => compact,
+            Density::Cozy => cozy,
+            Density::Comfortable => comfortable,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Table and DataTable
@@ -176,6 +199,13 @@ pub struct Table {
     filterable: bool,
     page_size: Option<usize>,
     on_select: Option<ValueHandler<Vec<usize>>>,
+    striped: bool,
+    bordered: bool,
+    hover: bool,
+    density: Density,
+    radius: Option<f32>,
+    scrollbar: ScrollbarStyle,
+    motion: Option<Motion>,
 }
 
 impl Table {
@@ -189,7 +219,53 @@ impl Table {
             filterable: false,
             page_size: None,
             on_select: None,
+            striped: false,
+            bordered: false,
+            hover: true,
+            density: Density::Cozy,
+            radius: None,
+            scrollbar: ScrollbarStyle::default(),
+            motion: None,
         }
+    }
+
+    /// Tint every other row.
+    pub fn striped(mut self, striped: bool) -> Self {
+        self.striped = striped;
+        self
+    }
+
+    /// Lines between columns too.
+    pub fn bordered(mut self, bordered: bool) -> Self {
+        self.bordered = bordered;
+        self
+    }
+
+    /// Light up the row under the pointer.
+    pub fn hover(mut self, hover: bool) -> Self {
+        self.hover = hover;
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = density;
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    pub fn scrollbar(mut self, style: ScrollbarStyle) -> Self {
+        self.scrollbar = style;
+        self
+    }
+
+    /// How rows arrive.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn column(mut self, column: Column) -> Self {
@@ -305,7 +381,7 @@ impl RenderOnce for Table {
         let mut header = div()
             .flex()
             .flex_none()
-            .h(px(36.0))
+            .h(px(self.density.pick(28.0, 36.0, 44.0)))
             .bg(t.surface_raised)
             .border_b_1()
             .border_color(t.border)
@@ -350,6 +426,9 @@ impl RenderOnce for Table {
             header = header.child(
                 column
                     .cell()
+                    .when(self.bordered && col + 1 < self.columns.len(), |d| {
+                        d.border_r_1().border_color(t.border)
+                    })
                     .id(sub_id(&self.id, format!("head-{col}")))
                     .child(column.title.clone())
                     .when(sortable, |d| {
@@ -376,19 +455,26 @@ impl RenderOnce for Table {
             );
         }
 
+        let row_height = self.density.pick(30.0, 40.0, 52.0);
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let count = shown.len();
         let mut body = div().flex().flex_col();
-        for &ix in &shown {
+        for (at, &ix) in shown.iter().enumerate() {
             let on = selected.contains(&ix);
             let mut row = div()
                 .id(sub_id(&self.id, format!("row-{ix}")))
                 .relative()
                 .flex()
                 .flex_none()
-                .min_h(px(40.0))
+                .min_h(px(row_height))
                 .border_b_1()
                 .border_color(t.border)
                 .when(on, |d| d.bg(t.soft(Tone::Accent)))
-                .when(!on, |d| d.hover(|s| s.bg(t.surface_raised)));
+                .when(!on && self.striped && at % 2 == 1, |d| {
+                    d.bg(t.surface_raised.opacity(0.55))
+                })
+                .when(!on && self.hover, |d| d.hover(|s| s.bg(t.surface_raised)));
             if self.selectable {
                 let state = state.clone();
                 let on_select = on_select.clone();
@@ -417,16 +503,18 @@ impl RenderOnce for Table {
             }
             for (col, column) in self.columns.iter().enumerate() {
                 let cell = self.rows[ix].get(col);
-                row = row.child(column.cell().when_some(cell, |d, cell| match &cell.draw {
-                    Some(draw) => d.child(draw(window, cx)),
-                    None => d.child(div().truncate().child(cell.text.clone())),
-                }));
+                let edge = self.bordered && col + 1 < self.columns.len();
+                row = row.child(
+                    column
+                        .cell()
+                        .when(edge, |d| d.border_r_1().border_color(t.border))
+                        .when_some(cell, |d, cell| match &cell.draw {
+                            Some(draw) => d.child(draw(window, cx)),
+                            None => d.child(div().truncate().child(cell.text.clone())),
+                        }),
+                );
             }
-            body = body.child(row.with_animation(
-                sub_id(&self.id, format!("in-{ix}-{version}")),
-                motion::once(280),
-                |row, v| row.opacity(v).left(px(10.0 * (1.0 - v))),
-            ));
+            body = body.child(arrive(&view, how, format!("in-{ix}-{version}"), at, count, row));
         }
         if shown.is_empty() {
             body = body.child(
@@ -486,16 +574,21 @@ impl RenderOnce for Table {
                 )
         });
 
+        let rows = div().id(sub_id(&self.id, "body")).child(body);
+        let rows = scroll_box(&self.id, self.max_height, self.scrollbar, rows, window, cx);
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
             .overflow_hidden()
-            .rounded(px(t.radius))
+            .rounded(px(self.radius.unwrap_or(t.radius)))
             .border_1()
             .border_color(t.border)
             .bg(t.surface)
+            .child(view.probe())
             .when_some(search, |d, search| {
                 d.child(
                     div()
@@ -515,12 +608,7 @@ impl RenderOnce for Table {
                 )
             })
             .child(header)
-            .child(
-                div()
-                    .id(sub_id(&self.id, "body"))
-                    .when_some(self.max_height, |d, h| d.max_h(px(h)).overflow_y_scroll())
-                    .child(body),
-            )
+            .child(rows)
             .when_some(pager, |d, pager| d.child(pager))
     }
 }
@@ -541,6 +629,10 @@ pub struct VirtualList {
     count: usize,
     height: f32,
     scroll_to: Option<usize>,
+    bordered: bool,
+    radius: Option<f32>,
+    scrollbar: ScrollbarStyle,
+    motion: Option<Motion>,
     item: DrawItem,
 }
 
@@ -555,6 +647,10 @@ impl VirtualList {
             count,
             height: 240.0,
             scroll_to: None,
+            bordered: true,
+            radius: None,
+            scrollbar: ScrollbarStyle::default(),
+            motion: None,
             item: Rc::new(move |ix, window: &mut Window, cx: &mut App| {
                 item(ix, window, cx).into_any_element()
             }),
@@ -563,6 +659,27 @@ impl VirtualList {
 
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
+        self
+    }
+
+    pub fn bordered(mut self, bordered: bool) -> Self {
+        self.bordered = bordered;
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    pub fn scrollbar(mut self, style: ScrollbarStyle) -> Self {
+        self.scrollbar = style;
+        self
+    }
+
+    /// How the list as a whole arrives; rows are drawn as they scroll in, so they do not.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
         self
     }
 
@@ -589,12 +706,15 @@ impl RenderOnce for VirtualList {
             state.update(cx, |s, _| s.jumped = to);
         }
         let item = self.item;
-        div()
+        let scroll = handle.0.borrow().base_handle.clone();
+        let bar = Scrollbar::new(sub_id(&self.id, "scrollbar"), &scroll).style(self.scrollbar);
+        let arrival = appear(sub_id(&self.id, "appear"), self.motion, 0, 1);
+        let frame = div()
+            .relative()
             .flex_none()
             .w_full()
-            .rounded(px(t.radius))
-            .border_1()
-            .border_color(t.border)
+            .rounded(px(self.radius.unwrap_or(t.radius)))
+            .when(self.bordered, |d| d.border_1().border_color(t.border))
             .bg(t.surface)
             .child(
                 uniform_list(self.id, self.count, move |range, window, cx| {
@@ -604,6 +724,8 @@ impl RenderOnce for VirtualList {
                 .w_full()
                 .h(px(self.height)),
             )
+            .child(bar);
+        arrival.child(frame)
     }
 }
 
@@ -658,6 +780,8 @@ pub struct Tree {
     nodes: Vec<TreeNode>,
     expanded: Vec<SharedString>,
     on_select: Option<ValueHandler<SharedString>>,
+    density: Density,
+    motion: Option<Motion>,
 }
 
 impl Tree {
@@ -667,7 +791,20 @@ impl Tree {
             nodes: Vec::new(),
             expanded: Vec::new(),
             on_select: None,
+            density: Density::Cozy,
+            motion: None,
         }
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = density;
+        self
+    }
+
+    /// How the top rows arrive.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn node(mut self, node: TreeNode) -> Self {
@@ -694,6 +831,7 @@ struct TreeDraw {
     open: HashSet<SharedString>,
     selected: Option<SharedString>,
     on_select: Option<ValueHandler<SharedString>>,
+    row_height: f32,
 }
 
 impl TreeDraw {
@@ -728,7 +866,7 @@ impl TreeDraw {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(28.0))
+            .h(px(self.row_height))
             .px_2()
             .rounded(px(6.0))
             .cursor_pointer()
@@ -795,10 +933,29 @@ impl RenderOnce for Tree {
                 open: s.open.clone(),
                 selected: s.selected.clone(),
                 on_select: self.on_select,
+                row_height: self.density.pick(24.0, 28.0, 36.0),
             }
         };
-        let rows: Vec<AnyElement> = self.nodes.into_iter().map(|n| draw.node(n)).collect();
-        div().flex().flex_col().flex_none().w_full().children(rows)
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let count = self.nodes.len();
+        let rows: Vec<_> = self
+            .nodes
+            .into_iter()
+            .enumerate()
+            .map(|(ix, n)| {
+                let slot = div().relative().flex().flex_col().child(draw.node(n));
+                arrive(&view, how, format!("node-{ix}"), ix, count, slot)
+            })
+            .collect();
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .child(view.probe())
+            .children(rows)
     }
 }
 
@@ -860,6 +1017,16 @@ impl FileTree {
             tree: Tree::new(id),
             paths: Vec::new(),
         }
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.tree = self.tree.density(density);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.tree = self.tree.motion(motion);
+        self
     }
 
     pub fn paths<S: Into<SharedString>>(mut self, paths: impl IntoIterator<Item = S>) -> Self {
@@ -948,6 +1115,8 @@ impl TimelineItem {
 pub struct Timeline {
     id: ElementId,
     items: Vec<TimelineItem>,
+    density: Density,
+    motion: Option<Motion>,
 }
 
 impl Timeline {
@@ -955,7 +1124,19 @@ impl Timeline {
         Timeline {
             id: id.into(),
             items: Vec::new(),
+            density: Density::Cozy,
+            motion: None,
         }
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = density;
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn item(mut self, item: TimelineItem) -> Self {
@@ -965,10 +1146,23 @@ impl Timeline {
 }
 
 impl RenderOnce for Timeline {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let count = self.items.len();
-        let mut list = div().flex().flex_col().flex_none().w_full();
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let (node, glyph, gap) = (
+            self.density.pick(18.0, 26.0, 32.0),
+            self.density.pick(10.0, 13.0, 16.0),
+            self.density.pick(8.0, 16.0, 26.0),
+        );
+        let mut list = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .child(view.probe());
         for (ix, item) in self.items.into_iter().enumerate() {
             let color = t.tone(item.tone);
             let dot = div()
@@ -976,13 +1170,13 @@ impl RenderOnce for Timeline {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(26.0))
+                .size(px(node))
                 .rounded_full()
                 .border_2()
                 .border_color(color)
                 .when(!item.pending, |d| d.bg(t.soft(item.tone)))
                 .when_some(item.icon, |d, name| {
-                    d.child(Icon::new(name).size(13.0).color(color))
+                    d.child(pop_icon(&view, how, format!("icon-{ix}"), name, glyph, color))
                 });
             let dot = if item.pending {
                 dot.with_animation(
@@ -1015,7 +1209,7 @@ impl RenderOnce for Timeline {
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .pb_4()
+                        .pb(px(gap))
                         .child(
                             div()
                                 .flex()
@@ -1030,14 +1224,7 @@ impl RenderOnce for Timeline {
                             d.child(div().text_size(px(12.0)).text_color(t.fg_muted).child(text))
                         }),
                 );
-            list = list.child(row.with_animation(
-                sub_id(&self.id, format!("item-{ix}")),
-                motion::linear(300 + 90 * count as u64),
-                move |row, v| {
-                    let v = motion::stagger(v, ix, count);
-                    row.opacity(v).left(px(-14.0 * (1.0 - v)))
-                },
-            ));
+            list = list.child(arrive(&view, how, format!("item-{ix}"), ix, count, row));
         }
         list
     }
@@ -1120,6 +1307,12 @@ pub struct Stat {
     delta: Option<f32>,
     icon: Option<SharedString>,
     width: f32,
+    tone: Tone,
+    variant: CardVariant,
+    size: Size,
+    radius: Option<f32>,
+    motion: Option<Motion>,
+    index: (usize, usize),
 }
 
 impl Stat {
@@ -1132,6 +1325,12 @@ impl Stat {
             delta: None,
             icon: None,
             width: 190.0,
+            tone: Tone::Accent,
+            variant: CardVariant::Outlined,
+            size: Size::Md,
+            radius: None,
+            motion: None,
+            index: (0, 1),
         }
     }
 
@@ -1160,56 +1359,121 @@ impl Stat {
         self.width = width;
         self
     }
+
+    /// The colour of the icon and the soft card.
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn variant(mut self, variant: CardVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    pub fn size(mut self, size: Size) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    /// How the card arrives; the number counts up on the same clock.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+
+    /// Arrive as item `index` of `count`.
+    pub fn index(mut self, index: usize, count: usize) -> Self {
+        self.index = (index, count);
+        self
+    }
 }
 
 impl RenderOnce for Stat {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
-        let figure = div().text_size(px(26.0)).font_weight(FontWeight::BOLD);
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let shown = view.shown;
+        let (index, count) = self.index;
+        let (text, pad) = match self.size {
+            Size::Sm => (20.0, 12.0),
+            Size::Md => (26.0, 16.0),
+            Size::Lg => (36.0, 22.0),
+        };
+        let figure = div().text_size(px(text)).font_weight(FontWeight::BOLD);
         let figure = match self.number {
-            Some((value, format)) => figure
-                .with_spring(
-                    sub_id(&self.id, "count"),
-                    motion::spring(motion::GENTLE, value).from(0.0),
-                    move |d, v| d.child(format(v)),
-                )
-                .into_any_element(),
+            Some((value, format)) => {
+                let spring_id = sub_id(&self.id, "count");
+                figure
+                    .with_animation(
+                        view.key.clone(),
+                        how.animation(count.clamp(1, 14)),
+                        move |d, time| {
+                            let p = arrived(how, shown, time, index, count);
+                            let format = format.clone();
+                            d.child(div().with_spring(
+                                spring_id.clone(),
+                                motion::spring(motion::GENTLE, value),
+                                move |d, v| d.child(format(v * p)),
+                            ))
+                        },
+                    )
+                    .into_any_element()
+            }
             None => figure.child(self.value).into_any_element(),
         };
-        Card::new(sub_id(&self.id, "card"))
+        let mut card = Card::new(sub_id(&self.id, "card"))
             .hoverable()
             .width(self.width)
-            .child(
+            .padding(pad)
+            .variant(self.variant)
+            .motion(how)
+            .index(index, count);
+        if self.variant == CardVariant::Soft {
+            card = card.tone(self.tone);
+        }
+        if let Some(radius) = self.radius {
+            card = card.radius(radius);
+        }
+        card.child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.0))
+                .text_color(t.fg_muted)
+                .child(view.probe())
+                .child(self.label)
+                .when_some(self.icon, |d, name| {
+                    d.child(pop_icon(&view, how, "icon", name, 15.0, t.tone(self.tone)))
+                }),
+        )
+        .child(figure)
+        .when_some(self.delta, |d, delta| {
+            let up = delta >= 0.0;
+            let color = if up { t.success } else { t.danger };
+            d.child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_1()
                     .text_size(px(12.0))
-                    .text_color(t.fg_muted)
-                    .child(self.label)
-                    .when_some(self.icon, |d, name| {
-                        d.child(Icon::new(name).size(15.0).color(t.accent))
-                    }),
+                    .text_color(color)
+                    .child(
+                        Icon::new(if up { "trending-up" } else { "trending-down" })
+                            .size(13.0)
+                            .color(color),
+                    )
+                    .child(format!("{delta:+.1}%")),
             )
-            .child(figure)
-            .when_some(self.delta, |d, delta| {
-                let up = delta >= 0.0;
-                let color = if up { t.success } else { t.danger };
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_size(px(12.0))
-                        .text_color(color)
-                        .child(
-                            Icon::new(if up { "trending-up" } else { "trending-down" })
-                                .size(13.0)
-                                .color(color),
-                        )
-                        .child(format!("{delta:+.1}%")),
-                )
-            })
+        })
     }
 }
 
@@ -1231,6 +1495,8 @@ pub struct Badge {
     variant: BadgeVariant,
     dot: bool,
     icon: Option<SharedString>,
+    size: Size,
+    radius: Option<f32>,
 }
 
 impl Badge {
@@ -1241,7 +1507,20 @@ impl Badge {
             variant: BadgeVariant::Soft,
             dot: false,
             icon: None,
+            size: Size::Md,
+            radius: None,
         }
+    }
+
+    pub fn size(mut self, size: Size) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Corner radius; a pill without one.
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
     }
 
     pub fn tone(mut self, tone: Tone) -> Self {
@@ -1274,15 +1553,20 @@ impl RenderOnce for Badge {
         } else {
             color
         };
+        let (height, text) = match self.size {
+            Size::Sm => (16.0, 10.0),
+            Size::Md => (20.0, 11.0),
+            Size::Lg => (26.0, 13.0),
+        };
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_1()
             .px_2()
-            .h(px(20.0))
-            .rounded_full()
-            .text_size(px(11.0))
+            .h(px(height))
+            .rounded(px(self.radius.unwrap_or(height / 2.0)))
+            .text_size(px(text))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ink)
             .map(|d| match self.variant {
@@ -1295,6 +1579,58 @@ impl RenderOnce for Badge {
                 d.child(Icon::new(name).size(11.0).color(ink))
             })
             .child(self.text)
+    }
+}
+
+/// Badges in a wrapping row, arriving one after another.
+#[derive(IntoElement)]
+pub struct BadgeGroup {
+    id: ElementId,
+    badges: Vec<Badge>,
+    motion: Option<Motion>,
+}
+
+impl BadgeGroup {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        BadgeGroup {
+            id: id.into(),
+            badges: Vec::new(),
+            motion: None,
+        }
+    }
+
+    pub fn badge(mut self, badge: Badge) -> Self {
+        self.badges.push(badge);
+        self
+    }
+
+    pub fn badges(mut self, badges: impl IntoIterator<Item = Badge>) -> Self {
+        self.badges.extend(badges);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+}
+
+impl RenderOnce for BadgeGroup {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let count = self.badges.len();
+        div()
+            .relative()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(view.probe())
+            .children(self.badges.into_iter().enumerate().map(|(ix, badge)| {
+                let slot = div().relative().flex_none().child(badge);
+                arrive(&view, how, format!("badge-{ix}"), ix, count, slot)
+            }))
     }
 }
 
@@ -1402,6 +1738,9 @@ pub struct Tag {
     tone: Tone,
     icon: Option<SharedString>,
     on_close: Option<Handler>,
+    variant: BadgeVariant,
+    size: Size,
+    motion: Option<Motion>,
 }
 
 impl Tag {
@@ -1412,7 +1751,25 @@ impl Tag {
             tone: Tone::Neutral,
             icon: None,
             on_close: None,
+            variant: BadgeVariant::Soft,
+            size: Size::Md,
+            motion: None,
         }
+    }
+
+    pub fn variant(mut self, variant: BadgeVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    pub fn size(mut self, size: Size) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn tone(mut self, tone: Tone) -> Self {
@@ -1434,19 +1791,30 @@ impl Tag {
 impl RenderOnce for Tag {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
-        let color = t.tone(self.tone);
+        let solid = self.variant == BadgeVariant::Solid;
+        let base = t.tone(self.tone);
+        let color = if solid { t.accent_fg } else { base };
+        let (height, text) = match self.size {
+            Size::Sm => (20.0, 11.0),
+            Size::Md => (24.0, 12.0),
+            Size::Lg => (30.0, 14.0),
+        };
         let chip = div()
             .flex()
             .flex_none()
             .items_center()
             .gap_1()
             .px_2()
-            .h(px(24.0))
+            .h(px(height))
             .rounded(px(6.0))
             .border_1()
-            .border_color(color.opacity(0.35))
-            .bg(t.soft(self.tone))
-            .text_size(px(12.0))
+            .border_color(base.opacity(0.35))
+            .map(|d| match self.variant {
+                BadgeVariant::Soft => d.bg(t.soft(self.tone)),
+                BadgeVariant::Solid => d.bg(base).text_color(color),
+                BadgeVariant::Outline => d,
+            })
+            .text_size(px(text))
             .when_some(self.icon, |d, name| {
                 d.child(Icon::new(name).size(12.0).color(color))
             })
@@ -1465,7 +1833,7 @@ impl RenderOnce for Tag {
                         }),
                 )
             });
-        motion::enter(sub_id(&self.id, "enter"), (0.0, 6.0), motion::BASE, chip)
+        appear(sub_id(&self.id, "appear"), self.motion, 0, 1).child(chip)
     }
 }
 
@@ -1487,6 +1855,8 @@ pub struct Avatar {
     size: f32,
     square: bool,
     status: Option<Tone>,
+    tone: Option<Tone>,
+    ring: Option<Tone>,
 }
 
 impl Avatar {
@@ -1497,6 +1867,8 @@ impl Avatar {
             size: 36.0,
             square: false,
             status: None,
+            tone: None,
+            ring: None,
         }
     }
 
@@ -1512,6 +1884,18 @@ impl Avatar {
 
     pub fn square(mut self) -> Self {
         self.square = true;
+        self
+    }
+
+    /// A colour of your choosing instead of the one made from the name.
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = Some(tone);
+        self
+    }
+
+    /// A ring around the picture.
+    pub fn ring(mut self, tone: Tone) -> Self {
+        self.ring = Some(tone);
         self
     }
 
@@ -1531,7 +1915,7 @@ impl RenderOnce for Avatar {
             .name
             .bytes()
             .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
-        let color = t.series(hash);
+        let color = self.tone.map_or_else(|| t.series(hash), |tone| t.tone(tone));
         let face = div()
             .flex()
             .items_center()
@@ -1551,6 +1935,15 @@ impl RenderOnce for Avatar {
                 ),
                 None => d.child(initials(&self.name)),
             });
+        let face = match self.ring {
+            Some(tone) => div()
+                .p(px(2.0))
+                .rounded(px(radius + 4.0))
+                .border_2()
+                .border_color(t.tone(tone))
+                .child(face),
+            None => face,
+        };
         div()
             .relative()
             .flex_none()
@@ -1578,6 +1971,7 @@ pub struct AvatarGroup {
     names: Vec<SharedString>,
     max: usize,
     size: f32,
+    motion: Option<Motion>,
 }
 
 impl AvatarGroup {
@@ -1587,11 +1981,17 @@ impl AvatarGroup {
             names: Vec::new(),
             max: 5,
             size: 36.0,
+            motion: None,
         }
     }
 
     pub fn names<S: Into<SharedString>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
         self.names.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
         self
     }
 
@@ -1614,7 +2014,15 @@ impl RenderOnce for AvatarGroup {
         let size = self.size;
         let rest = self.names.len().saturating_sub(self.max);
         let overlap = -size * 0.25;
-        let mut row = div().flex().items_center().pt(px(24.0));
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let count = self.names.len().min(self.max) + usize::from(rest > 0);
+        let mut row = div()
+            .relative()
+            .flex()
+            .items_center()
+            .pt(px(24.0))
+            .child(view.probe());
         for (ix, name) in self.names.into_iter().take(self.max).enumerate() {
             let on = over == Some(ix);
             let hovered = hovered.clone();
@@ -1622,7 +2030,6 @@ impl RenderOnce for AvatarGroup {
                 .id(sub_id(&self.id, format!("face-{ix}")))
                 .relative()
                 .flex_none()
-                .when(ix > 0, |d| d.ml(px(overlap)))
                 .rounded_full()
                 .border_2()
                 .border_color(t.surface)
@@ -1659,29 +2066,35 @@ impl RenderOnce for AvatarGroup {
                         }
                     });
                 });
-            row = row.child(slot.with_spring(
+            let slot = slot.with_spring(
                 sub_id(&self.id, format!("lift-{ix}")),
                 motion::spring(motion::BOUNCY, if on { 1.0 } else { 0.0 }),
                 |d, v| d.top(px(-6.0 * v)),
-            ));
+            );
+            let place = div()
+                .relative()
+                .flex_none()
+                .when(ix > 0, |d| d.ml(px(overlap)))
+                .child(slot);
+            row = row.child(arrive(&view, how, format!("face-{ix}"), ix, count, place));
         }
         if rest > 0 {
-            row = row.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .ml(px(overlap))
-                    .size(px(size + 4.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(t.surface)
-                    .bg(t.surface_raised)
-                    .text_size(px(12.0))
-                    .text_color(t.fg_muted)
-                    .child(format!("+{rest}")),
-            );
+            let more = div()
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .ml(px(overlap))
+                .size(px(size + 4.0))
+                .rounded_full()
+                .border_2()
+                .border_color(t.surface)
+                .bg(t.surface_raised)
+                .text_size(px(12.0))
+                .text_color(t.fg_muted)
+                .child(format!("+{rest}"));
+            row = row.child(arrive(&view, how, "more", count - 1, count, more));
         }
         row
     }
@@ -1693,18 +2106,26 @@ impl RenderOnce for AvatarGroup {
 #[derive(IntoElement)]
 pub struct Kbd {
     keys: Vec<SharedString>,
+    size: Size,
 }
 
 impl Kbd {
     pub fn new(key: impl Into<SharedString>) -> Self {
         Kbd {
             keys: vec![key.into()],
+            size: Size::Md,
         }
+    }
+
+    pub fn size(mut self, size: Size) -> Self {
+        self.size = size;
+        self
     }
 
     pub fn combo<S: Into<SharedString>>(keys: impl IntoIterator<Item = S>) -> Self {
         Kbd {
             keys: keys.into_iter().map(Into::into).collect(),
+            size: Size::Md,
         }
     }
 }
@@ -1712,6 +2133,11 @@ impl Kbd {
 impl RenderOnce for Kbd {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
+        let (min, text) = match self.size {
+            Size::Sm => (18.0, 10.0),
+            Size::Md => (22.0, 11.0),
+            Size::Lg => (30.0, 14.0),
+        };
         div()
             .flex()
             .flex_none()
@@ -1722,14 +2148,14 @@ impl RenderOnce for Kbd {
                     .flex()
                     .justify_center()
                     .px(px(6.0))
-                    .min_w(px(22.0))
+                    .min_w(px(min))
                     .rounded(px(5.0))
                     .border_1()
                     .border_b(px(3.0))
                     .border_color(t.border_strong)
                     .bg(t.surface_raised)
                     .font_family(t.mono_family.clone())
-                    .text_size(px(11.0))
+                    .text_size(px(text))
                     .child(key)
             }))
     }
@@ -1907,6 +2333,23 @@ impl RenderOnce for CodeBlock {
                 )
         });
         let lines: Vec<_> = lines.collect();
+        let code = div()
+            .id(sub_id(&self.id, "lines"))
+            .flex()
+            .flex_col()
+            .py_2()
+            .overflow_x_scroll()
+            .font_family(t.mono_family.clone())
+            .text_size(px(12.0))
+            .children(lines);
+        let code = scroll_box(
+            &self.id,
+            self.max_height,
+            ScrollbarStyle::default(),
+            code,
+            window,
+            cx,
+        );
 
         div()
             .flex()
@@ -1932,18 +2375,7 @@ impl RenderOnce for CodeBlock {
                     .child(self.title.unwrap_or_else(|| self.language.clone()))
                     .child(copy),
             )
-            .child(
-                div()
-                    .id(sub_id(&self.id, "lines"))
-                    .flex()
-                    .flex_col()
-                    .py_2()
-                    .overflow_x_scroll()
-                    .when_some(self.max_height, |d, h| d.max_h(px(h)).overflow_y_scroll())
-                    .font_family(t.mono_family.clone())
-                    .text_size(px(12.0))
-                    .children(lines),
-            )
+            .child(code)
     }
 }
 
@@ -2320,7 +2752,7 @@ impl DiffView {
 }
 
 impl RenderOnce for DiffView {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let old: Vec<&str> = self.old.lines().collect();
         let new: Vec<&str> = self.new.lines().collect();
@@ -2365,6 +2797,24 @@ impl RenderOnce for DiffView {
             );
         }
 
+        let changes = div()
+            .id(self.id.clone())
+            .flex()
+            .flex_col()
+            .py_1()
+            .overflow_x_scroll()
+            .font_family(t.mono_family.clone())
+            .text_size(px(12.0))
+            .children(rows);
+        let changes = scroll_box(
+            &self.id,
+            self.max_height,
+            ScrollbarStyle::default(),
+            changes,
+            window,
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -2394,18 +2844,7 @@ impl RenderOnce for DiffView {
                     .child(div().text_color(t.success).child(format!("+{added}")))
                     .child(div().text_color(t.danger).child(format!("-{removed}"))),
             )
-            .child(
-                div()
-                    .id(self.id)
-                    .flex()
-                    .flex_col()
-                    .py_1()
-                    .overflow_x_scroll()
-                    .when_some(self.max_height, |d, h| d.max_h(px(h)).overflow_y_scroll())
-                    .font_family(t.mono_family.clone())
-                    .text_size(px(12.0))
-                    .children(rows),
-            )
+            .child(changes)
     }
 }
 
@@ -2529,6 +2968,7 @@ pub struct KanbanBoard {
     id: ElementId,
     columns: Vec<KanbanColumn>,
     on_move: Option<ValueHandler<KanbanMove>>,
+    motion: Option<Motion>,
 }
 
 impl KanbanBoard {
@@ -2537,7 +2977,14 @@ impl KanbanBoard {
             id: id.into(),
             columns: Vec::new(),
             on_move: None,
+            motion: None,
         }
+    }
+
+    /// How the columns arrive.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     pub fn columns(mut self, columns: impl IntoIterator<Item = KanbanColumn>) -> Self {
@@ -2552,8 +2999,11 @@ impl KanbanBoard {
 }
 
 impl RenderOnce for KanbanBoard {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let columns = self.columns.len();
         let board = self.id;
         let on_move = self.on_move;
         let drop_to = |column: SharedString, before: Option<SharedString>| {
@@ -2581,7 +3031,7 @@ impl RenderOnce for KanbanBoard {
             .gap_3()
             .w_full()
             .overflow_x_scroll();
-        for column in self.columns {
+        for (place, column) in self.columns.into_iter().enumerate() {
             let column_id = column.id.clone();
             let count = column.cards.len();
             let mut list = div()
@@ -2651,9 +3101,17 @@ impl RenderOnce for KanbanBoard {
                     |d, v| d.opacity(0.3 + 0.7 * v).top(px(-8.0 * (1.0 - v))),
                 ));
             }
-            row = row.child(list);
+            let slot = div().relative().flex_none().child(list);
+            row = row.child(arrive(
+                &view,
+                how,
+                format!("column-{place}"),
+                place,
+                columns,
+                slot,
+            ));
         }
-        row
+        div().relative().w_full().child(view.probe()).child(row)
     }
 }
 
@@ -2723,6 +3181,7 @@ pub struct SortableList {
     items: Vec<SortableItem>,
     row_height: f32,
     on_reorder: Option<ValueHandler<(usize, usize)>>,
+    motion: Option<Motion>,
 }
 
 impl SortableList {
@@ -2732,11 +3191,17 @@ impl SortableList {
             items: Vec::new(),
             row_height: 46.0,
             on_reorder: None,
+            motion: None,
         }
     }
 
     pub fn items(mut self, items: impl IntoIterator<Item = SortableItem>) -> Self {
         self.items.extend(items);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
         self
     }
 
@@ -2773,7 +3238,14 @@ impl RenderOnce for SortableList {
         let on_reorder = self.on_reorder;
         let move_state = state.clone();
 
-        let mut list = div().relative().flex_none().w_full().h(px(step * count as f32));
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let mut list = div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(step * count as f32))
+            .child(view.probe());
         for (ix, item) in self.items.into_iter().enumerate() {
             let held = dragging.as_ref() == Some(&item.key);
             let drag = SortDrag {
@@ -2809,6 +3281,8 @@ impl RenderOnce for SortableList {
                     update(&state, cx, |s| s.dragging = Some(key));
                     cx.new(|_| drag.clone())
                 });
+            let part = format!("in-{}", item.key);
+            let row = arrive(&view, how, part, ix, count, div().relative().child(row));
             list = list.child(div().absolute().left_0().w_full().child(row).with_spring(
                 sub_id(&self.id, format!("slot-{}", item.key)),
                 motion::spring(motion::SMOOTH, ix as f32 * step),
@@ -2878,6 +3352,8 @@ struct SwipeState {
 pub struct SwipeRow {
     id: ElementId,
     actions: Vec<SwipeAction>,
+    motion: Option<Motion>,
+    index: (usize, usize),
     children: Vec<AnyElement>,
 }
 
@@ -2886,8 +3362,21 @@ impl SwipeRow {
         SwipeRow {
             id: id.into(),
             actions: Vec::new(),
+            motion: None,
+            index: (0, 1),
             children: Vec::new(),
         }
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = Some(motion);
+        self
+    }
+
+    /// Arrive as row `index` of `count`.
+    pub fn index(mut self, index: usize, count: usize) -> Self {
+        self.index = (index, count);
+        self
     }
 
     pub fn action(mut self, action: SwipeAction) -> Self {
@@ -2976,7 +3465,7 @@ impl RenderOnce for SwipeRow {
             .on_mouse_up(MouseButton::Left, move |_, _, cx| release(&up, cx))
             .on_mouse_up_out(MouseButton::Left, move |_, _, cx| release(&up_out, cx));
 
-        div()
+        let frame = div()
             .relative()
             .flex()
             .flex_col()
@@ -2991,6 +3480,13 @@ impl RenderOnce for SwipeRow {
                 sub_id(&self.id, "slide"),
                 motion::spring(motion::SNAPPY, offset),
                 |d, v| d.left(px(v)),
-            ))
+            ));
+        appear(
+            sub_id(&self.id, "appear"),
+            self.motion,
+            self.index.0,
+            self.index.1,
+        )
+        .child(frame)
     }
 }

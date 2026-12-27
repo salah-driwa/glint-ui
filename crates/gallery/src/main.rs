@@ -6,8 +6,15 @@ mod demo;
 mod pages;
 
 use glint::{
+    components::{
+        button::{Button, ButtonVariant, Size},
+        controls::Switch,
+        pickers::Select,
+    },
     input::{Input, InputState},
     prelude::*,
+    reveal::{self, Appear, Easing, Entrance},
+    scroll::{ScrollView, Scrollbar},
     theme,
 };
 use gpui::{ScrollHandle, TitlebarOptions, WindowBounds, WindowOptions};
@@ -124,7 +131,7 @@ impl Gallery {
                     .border_color(t.border)
                     .child(Input::new(&self.search).appearance(false).bordered(false)),
             )
-            .child(div().id("pages").flex_1().overflow_y_scroll().child(list))
+            .child(ScrollView::new("pages").child(list))
             .child(mode)
             .child(accents)
     }
@@ -165,42 +172,114 @@ impl Gallery {
             // The card carries the same id, because components render later, inside it.
             // Without it, two demos using one component id would share its state.
             body = body.child(
-                div()
-                    .id(ElementId::Name(id))
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap_3()
-                    .p_4()
-                    .rounded(px(14.0))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.surface)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(demo.name))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(t.fg_muted)
-                                    .child(demo.summary),
-                            ),
-                    )
-                    .child(stage),
+                Appear::new(ElementId::Name(format!("card-{id}").into())).child(
+                    div()
+                        .id(ElementId::Name(id))
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap_3()
+                        .p_4()
+                        .rounded(px(14.0))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.surface)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(demo.name))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(t.fg_muted)
+                                        .child(demo.summary),
+                                ),
+                        )
+                        .child(stage),
+                ),
             );
         }
-        div()
+        let page = div()
             .id("content")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .child(body);
+        div()
+            .flex()
+            .flex_col()
             .flex_1()
             .h_full()
             .min_w_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(body)
+            .child(toolbar(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(page)
+                    .child(Scrollbar::new("content-bar", &self.scroll)),
+            )
     }
+}
+
+/// How things arrive, for every component that has an entrance.
+fn toolbar(cx: &App) -> impl IntoElement {
+    let t = cx.theme().clone();
+    let motion = reveal::defaults(cx);
+    let speeds: [(&str, u64); 3] = [("Fast", 300), ("Normal", 600), ("Slow", 1400)];
+    let caption = |text: &'static str| div().text_size(px(11.0)).text_color(t.fg_subtle).child(text);
+    let entrance = Entrance::ALL.iter().position(|e| *e == motion.entrance);
+    let easing = Easing::ALL.iter().position(|e| *e == motion.easing);
+    let speed = speeds.iter().position(|(_, ms)| *ms == motion.duration_ms);
+
+    div()
+        .flex()
+        .flex_wrap()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_6()
+        .py_2()
+        .border_b_1()
+        .border_color(t.border)
+        .child(caption("Entrance"))
+        .child(
+            Select::new("motion-entrance", Entrance::ALL.map(Entrance::name))
+                .selected(entrance)
+                .width(130.0)
+                .on_change(move |ix, _, cx| reveal::set_defaults(motion.entrance(Entrance::ALL[*ix]), cx)),
+        )
+        .child(caption("Curve"))
+        .child(
+            Select::new("motion-easing", Easing::ALL.map(Easing::name))
+                .selected(easing)
+                .width(110.0)
+                .on_change(move |ix, _, cx| reveal::set_defaults(motion.easing(Easing::ALL[*ix]), cx)),
+        )
+        .child(caption("Speed"))
+        .child(
+            Select::new("motion-speed", speeds.map(|(name, _)| name))
+                .selected(speed)
+                .width(100.0)
+                .on_change(move |ix, _, cx| reveal::set_defaults(motion.duration(speeds[*ix].1), cx)),
+        )
+        .child(
+            Button::new("motion-replay")
+                .label("Replay")
+                .icon("rotate-ccw")
+                .variant(ButtonVariant::Outline)
+                .size(Size::Sm)
+                .on_click(|_, _, cx| reveal::replay(cx)),
+        )
+        .child(
+            Switch::new("motion-repeat")
+                .checked(reveal::repeats(cx))
+                .on_change(|on, _, cx| reveal::set_repeats(*on, cx)),
+        )
+        .child(caption("Again on scroll"))
 }
 
 impl gpui::Render for Gallery {

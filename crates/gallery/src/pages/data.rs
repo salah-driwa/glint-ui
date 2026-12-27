@@ -1,5 +1,10 @@
-use glint::{components::button::*, components::data::*, prelude::*, state::keyed, state::update};
+use glint::{
+    components::{button::*, data::*, layout::CardVariant},
+    prelude::*,
+    state::{keyed, update},
+};
 
+use super::feedback::{SIZE_NAMES, SIZES, TONE_NAMES, TONES, arrival, choice, toggle};
 use crate::demo::{Demo, column, demo, label, row};
 
 pub fn demos() -> Vec<Demo> {
@@ -58,8 +63,29 @@ fn people(mut table: Table) -> Table {
     table
 }
 
-fn table(_window: &mut Window, _cx: &mut App) -> AnyElement {
-    people(Table::new("people").selectable().max_height(220.0)).into_any_element()
+const DENSITIES: [Density; 3] = [Density::Compact, Density::Cozy, Density::Comfortable];
+const DENSITY_NAMES: [&str; 3] = ["Compact", "Cozy", "Roomy"];
+
+fn table(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (density, densities) = choice("density", DENSITY_NAMES, 1, window, cx);
+    let (striped, stripes) = toggle("striped", "Striped", false, window, cx);
+    let (bordered, borders) = toggle("bordered", "Bordered", false, window, cx);
+    let (hover, hovers) = toggle("hover", "Hover", true, window, cx);
+    let (motion, motions) = arrival(window, cx);
+    column()
+        .child(row().child(densities).child(stripes).child(borders).child(hovers))
+        .child(motions)
+        .child(people(
+            Table::new("people")
+                .selectable()
+                .max_height(220.0)
+                .density(DENSITIES[density])
+                .striped(striped)
+                .bordered(bordered)
+                .hover(hover)
+                .motion(motion),
+        ))
+        .into_any_element()
 }
 
 fn data_table(_window: &mut Window, _cx: &mut App) -> AnyElement {
@@ -84,6 +110,8 @@ fn data_table(_window: &mut Window, _cx: &mut App) -> AnyElement {
 }
 
 fn virtual_list(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (bordered, borders) = toggle("bordered", "Bordered", true, window, cx);
+    let (motion, motions) = arrival(window, cx);
     let target = keyed("target", window, cx, || None::<usize>);
     let at = *target.read(cx);
     let mut list = VirtualList::new("numbers", 10_000, |ix, _, cx| {
@@ -97,11 +125,15 @@ fn virtual_list(window: &mut Window, cx: &mut App) -> AnyElement {
             .border_color(cx.theme().border)
             .child(format!("Row {}", ix + 1))
     })
-    .height(200.0);
+    .height(200.0)
+    .bordered(bordered)
+    .motion(motion);
     if let Some(ix) = at {
         list = list.scroll_to(ix);
     }
     column()
+        .child(borders)
+        .child(motions)
         .items_start()
         .child(
             Button::new("jump")
@@ -116,11 +148,17 @@ fn virtual_list(window: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-fn tree(_window: &mut Window, _cx: &mut App) -> AnyElement {
-    div()
+fn tree(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (density, densities) = choice("density", DENSITY_NAMES, 1, window, cx);
+    let (motion, motions) = arrival(window, cx);
+    column()
         .w(px(300.0))
+        .child(densities)
+        .child(motions)
         .child(
             Tree::new("org")
+                .density(DENSITIES[density])
+                .motion(motion)
                 .expanded(["eng"])
                 .node(
                     TreeNode::new("eng", "Engineering")
@@ -162,8 +200,12 @@ fn file_tree(_window: &mut Window, _cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-fn timeline(_window: &mut Window, _cx: &mut App) -> AnyElement {
-    Timeline::new("release")
+fn timeline(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (density, densities) = choice("density", DENSITY_NAMES, 1, window, cx);
+    let (motion, motions) = arrival(window, cx);
+    let line = Timeline::new("release")
+        .density(DENSITIES[density])
+        .motion(motion)
         .item(
             TimelineItem::new("Planned")
                 .time("Mon")
@@ -183,7 +225,11 @@ fn timeline(_window: &mut Window, _cx: &mut App) -> AnyElement {
                 .icon("eye")
                 .description("Two comments left"),
         )
-        .item(TimelineItem::new("Release").pending().tone(Tone::Neutral))
+        .item(TimelineItem::new("Release").pending().tone(Tone::Neutral));
+    column()
+        .child(densities)
+        .child(motions)
+        .child(line)
         .into_any_element()
 }
 
@@ -202,25 +248,62 @@ fn descriptions(_window: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-fn stat(_window: &mut Window, _cx: &mut App) -> AnyElement {
-    row()
+fn stat(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (variant, variants) = choice(
+        "variant",
+        ["Outlined", "Elevated", "Soft", "Ghost"],
+        0,
+        window,
+        cx,
+    );
+    let variant = [
+        CardVariant::Outlined,
+        CardVariant::Elevated,
+        CardVariant::Soft,
+        CardVariant::Ghost,
+    ][variant];
+    let (size, sizes) = choice("size", SIZE_NAMES, 1, window, cx);
+    let (tone, tones) = choice("tone", TONE_NAMES, 0, window, cx);
+    let (motion, motions) = arrival(window, cx);
+    let styled = move |stat: Stat, ix: usize| {
+        stat.variant(variant)
+            .size(SIZES[size])
+            .tone(TONES[tone])
+            .motion(motion)
+            .index(ix, 3)
+    };
+    column()
+        .child(row().child(variants).child(sizes))
+        .child(tones)
+        .child(motions)
         .child(
-            Stat::new("revenue", "Revenue")
-                .number(48_250.0, |v| format!("${v:.0}"))
-                .delta(12.4)
-                .icon("dollar-sign"),
+            row()
+                .child(styled(
+                    Stat::new("revenue", "Revenue")
+                        .number(48_250.0, |v| format!("${v:.0}"))
+                        .delta(12.4)
+                        .icon("dollar-sign"),
+                    0,
+                ))
+                .child(styled(
+                    Stat::new("users", "Active users")
+                        .number(1_284.0, |v| format!("{v:.0}"))
+                        .delta(-3.1)
+                        .icon("users"),
+                    1,
+                ))
+                .child(styled(
+                    Stat::new("uptime", "Uptime").value("99.98%").icon("activity"),
+                    2,
+                )),
         )
-        .child(
-            Stat::new("users", "Active users")
-                .number(1_284.0, |v| format!("{v:.0}"))
-                .delta(-3.1)
-                .icon("users"),
-        )
-        .child(Stat::new("uptime", "Uptime").value("99.98%").icon("activity"))
         .into_any_element()
 }
 
-fn badge(_window: &mut Window, cx: &mut App) -> AnyElement {
+fn badge(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (size, sizes) = choice("size", SIZE_NAMES, 1, window, cx);
+    let (square, squares) = toggle("square", "Square", false, window, cx);
+    let (motion, motions) = arrival(window, cx);
     let tones = [
         ("Neutral", Tone::Neutral),
         ("Accent", Tone::Accent),
@@ -229,16 +312,26 @@ fn badge(_window: &mut Window, cx: &mut App) -> AnyElement {
         ("Danger", Tone::Danger),
         ("Info", Tone::Info),
     ];
-    let line = |variant| row().children(tones.map(|(n, t)| Badge::new(n).tone(t).variant(variant)));
+    let styled = move |badge: Badge| {
+        let badge = badge.size(SIZES[size]);
+        if square { badge.radius(4.0) } else { badge }
+    };
+    let line = |id: &'static str, variant| {
+        BadgeGroup::new(id)
+            .motion(motion)
+            .badges(tones.map(|(n, t)| styled(Badge::new(n).tone(t).variant(variant))))
+    };
     column()
-        .child(line(BadgeVariant::Soft))
-        .child(line(BadgeVariant::Solid))
-        .child(line(BadgeVariant::Outline))
+        .child(row().child(sizes).child(squares))
+        .child(motions)
+        .child(line("soft", BadgeVariant::Soft))
+        .child(line("solid", BadgeVariant::Solid))
+        .child(line("outline", BadgeVariant::Outline))
         .child(label("with dot and icon", cx))
         .child(
             row()
-                .child(Badge::new("Live").tone(Tone::Success).dot())
-                .child(Badge::new("Verified").icon("check")),
+                .child(styled(Badge::new("Live").tone(Tone::Success).dot()))
+                .child(styled(Badge::new("Verified").icon("check"))),
         )
         .into_any_element()
 }
@@ -271,12 +364,19 @@ fn tag(window: &mut Window, cx: &mut App) -> AnyElement {
     let tags = keyed("tags", window, cx, || ALL.to_vec());
     let current = tags.read(cx).clone();
     let restore = tags.clone();
-    row()
+    let (variant, variants) = choice("variant", ["Soft", "Solid", "Outline"], 0, window, cx);
+    let variant = [BadgeVariant::Soft, BadgeVariant::Solid, BadgeVariant::Outline][variant];
+    let (size, sizes) = choice("size", SIZE_NAMES, 1, window, cx);
+    let (motion, motions) = arrival(window, cx);
+    let chips = row()
         .children(current.into_iter().map(|name| {
             let tags = tags.clone();
             Tag::new(name, name)
                 .tone(Tone::Accent)
                 .icon("hash")
+                .variant(variant)
+                .size(SIZES[size])
+                .motion(motion)
                 .on_close(move |_, cx| update(&tags, cx, |t| t.retain(|n| *n != name)))
         }))
         .child(
@@ -285,31 +385,57 @@ fn tag(window: &mut Window, cx: &mut App) -> AnyElement {
                 .variant(ButtonVariant::Ghost)
                 .size(Size::Sm)
                 .on_click(move |_, _, cx| update(&restore, cx, |t| *t = ALL.to_vec())),
+        );
+    column()
+        .child(row().child(variants).child(sizes))
+        .child(motions)
+        .child(chips)
+        .into_any_element()
+}
+
+fn avatar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (ring, rings) = toggle("ring", "Ring", false, window, cx);
+    let styled = move |avatar: Avatar| {
+        if ring { avatar.ring(Tone::Accent) } else { avatar }
+    };
+    column()
+        .child(rings)
+        .child(
+            row()
+                .child(styled(
+                    Avatar::new("Ada Lovelace").size(48.0).status(Tone::Success),
+                ))
+                .child(styled(Avatar::new("Alan Turing").status(Tone::Warning)))
+                .child(styled(Avatar::new("Grace Hopper").square()))
+                .child(styled(Avatar::new("Ken").size(28.0).tone(Tone::Info))),
         )
         .into_any_element()
 }
 
-fn avatar(_window: &mut Window, _cx: &mut App) -> AnyElement {
-    row()
-        .child(Avatar::new("Ada Lovelace").size(48.0).status(Tone::Success))
-        .child(Avatar::new("Alan Turing").status(Tone::Warning))
-        .child(Avatar::new("Grace Hopper").square())
-        .child(Avatar::new("Ken").size(28.0))
+fn avatar_group(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (motion, motions) = arrival(window, cx);
+    column()
+        .child(motions)
+        .child(
+            AvatarGroup::new("team")
+                .names(PEOPLE.map(|p| p.0).into_iter().take(9))
+                .max(5)
+                .motion(motion),
+        )
         .into_any_element()
 }
 
-fn avatar_group(_window: &mut Window, _cx: &mut App) -> AnyElement {
-    AvatarGroup::new("team")
-        .names(PEOPLE.map(|p| p.0).into_iter().take(9))
-        .max(5)
-        .into_any_element()
-}
-
-fn kbd(_window: &mut Window, _cx: &mut App) -> AnyElement {
-    row()
-        .child(Kbd::new("Esc"))
-        .child(Kbd::combo(["Ctrl", "K"]))
-        .child(Kbd::combo(["Ctrl", "Shift", "P"]))
+fn kbd(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (size, sizes) = choice("size", SIZE_NAMES, 1, window, cx);
+    let size = SIZES[size];
+    column()
+        .child(sizes)
+        .child(
+            row()
+                .child(Kbd::new("Esc").size(size))
+                .child(Kbd::combo(["Ctrl", "K"]).size(size))
+                .child(Kbd::combo(["Ctrl", "Shift", "P"]).size(size)),
+        )
         .into_any_element()
 }
 
@@ -361,9 +487,15 @@ fn board() -> Vec<KanbanColumn> {
 fn kanban(window: &mut Window, cx: &mut App) -> AnyElement {
     let columns = keyed("columns", window, cx, board);
     let current = columns.read(cx).clone();
-    KanbanBoard::new("board")
-        .columns(current)
-        .on_move(move |mv, _, cx| update(&columns, cx, |c| apply_move(c, mv)))
+    let (motion, motions) = arrival(window, cx);
+    column()
+        .child(motions)
+        .child(
+            KanbanBoard::new("board")
+                .columns(current)
+                .motion(motion)
+                .on_move(move |mv, _, cx| update(&columns, cx, |c| apply_move(c, mv))),
+        )
         .into_any_element()
 }
 
@@ -379,10 +511,13 @@ fn sortable(window: &mut Window, cx: &mut App) -> AnyElement {
         ]
     });
     let current = items.read(cx).clone();
-    div()
+    let (motion, motions) = arrival(window, cx);
+    column()
         .w(px(340.0))
+        .child(motions)
         .child(
             SortableList::new("steps")
+                .motion(motion)
                 .items(current)
                 .on_reorder(move |&(from, to), _, cx| update(&items, cx, |i| move_item(i, from, to))),
         )
@@ -394,11 +529,14 @@ fn swipe(window: &mut Window, cx: &mut App) -> AnyElement {
         SharedString::from("Swipe a row to the left")
     });
     let message = last.read(cx).clone();
-    let mut list = column().w(px(360.0)).gap_2();
-    for (name, team, _) in PEOPLE.into_iter().take(3) {
+    let (motion, motions) = arrival(window, cx);
+    let mut list = column().w(px(360.0)).gap_2().child(motions);
+    for (ix, (name, team, _)) in PEOPLE.into_iter().take(3).enumerate() {
         let (archive, delete) = (last.clone(), last.clone());
         list = list.child(
             SwipeRow::new(name)
+                .motion(motion)
+                .index(ix, 3)
                 .action(SwipeAction::new("archive", "Archive", move |_, cx| {
                     update(&archive, cx, |m| *m = format!("Archived {name}").into())
                 }))

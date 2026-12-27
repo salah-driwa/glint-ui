@@ -1,12 +1,14 @@
 use std::time::Duration;
 
 use glint::{
-    components::{button::*, overlays::*},
+    components::{button::*, overlays::*, pickers::Select},
     overlay::trigger_bounds,
     prelude::*,
+    reveal::{Entrance, Motion},
     state::{keyed, update},
 };
 
+use super::feedback::{choice, toggle};
 use crate::demo::{Demo, column, demo, label, row};
 
 pub fn demos() -> Vec<Demo> {
@@ -39,6 +41,40 @@ pub fn demos() -> Vec<Demo> {
         demo("Tour", "A spotlight that glides between targets", tour),
         demo("Lightbox", "A full-window viewer with arrow keys", lightbox),
     ]
+}
+
+const ENTRANCES: [(&str, Option<Entrance>); 8] = [
+    ("Default", None),
+    ("Fade", Some(Entrance::Fade)),
+    ("Rise", Some(Entrance::Rise)),
+    ("Drop", Some(Entrance::Drop)),
+    ("Slide left", Some(Entrance::SlideLeft)),
+    ("Slide right", Some(Entrance::SlideRight)),
+    ("Zoom", Some(Entrance::Grow)),
+    ("None", Some(Entrance::None)),
+];
+
+/// Pickers for how an overlay comes and goes. `None` keeps its own way.
+fn entrance(window: &mut Window, cx: &mut App) -> (Option<Motion>, gpui::Div) {
+    let state = keyed("entrance", window, cx, || 0usize);
+    let chosen = *state.read(cx);
+    let (speed, speeds) = choice("speed", ["Fast", "Normal", "Slow"], 1, window, cx);
+    let motion = ENTRANCES[chosen]
+        .1
+        .map(|how| Motion::new(how).duration([140, 260, 700][speed]));
+    let controls = row()
+        .child(
+            Select::new("entrance-pick", ENTRANCES.map(|e| e.0))
+                .selected(Some(chosen))
+                .width(140.0)
+                .on_change(move |ix, _, cx| {
+                    let ix = *ix;
+                    update(&state, cx, |s| *s = ix);
+                }),
+        )
+        // The speeds apply once an entrance is picked.
+        .when(chosen > 0, |d| d.child(speeds));
+    (motion, controls)
 }
 
 /// A remembered on/off value.
@@ -77,10 +113,18 @@ fn dialog(window: &mut Window, cx: &mut App) -> AnyElement {
     let (open, state) = flag("open", window, cx);
     let save = set(&state, false);
     let cancel = set(&state, false);
-    row()
-        .child(opener("open-dialog", "Edit profile", &state))
+    let (motion, controls) = entrance(window, cx);
+    let (closable, closes) = toggle("closable", "Close button", true, window, cx);
+    let mut dialog = Dialog::new("dialog").close_button(closable);
+    if let Some(motion) = motion {
+        dialog = dialog.motion(motion);
+    }
+    column()
+        .child(controls)
+        .child(closes)
+        .child(row().child(opener("open-dialog", "Edit profile", &state)))
         .child(
-            Dialog::new("dialog")
+            dialog
                 .open(open)
                 .title("Edit profile")
                 .description("Changes are saved when you press Save.")
@@ -144,9 +188,16 @@ fn drawer(window: &mut Window, cx: &mut App) -> AnyElement {
         Side::Left | Side::Right => 360.0,
         Side::Top | Side::Bottom => 260.0,
     };
-    buttons
+    let (motion, controls) = entrance(window, cx);
+    let mut drawer = Drawer::new("drawer");
+    if let Some(motion) = motion {
+        drawer = drawer.motion(motion);
+    }
+    column()
+        .child(controls)
+        .child(buttons)
         .child(
-            Drawer::new("drawer")
+            drawer
                 .open(open)
                 .side(shown)
                 .size(size)
@@ -177,15 +228,20 @@ fn bottom_sheet(window: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-fn popover(_: &mut Window, _: &mut App) -> AnyElement {
+fn popover(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (motion, controls) = entrance(window, cx);
     let mut all = row();
     for (id, text, placement) in [
         ("below", "Below", Placement::BottomStart),
         ("above", "Above", Placement::Top),
         ("right", "Right", Placement::Right),
     ] {
+        let mut popover = Popover::new(id);
+        if let Some(motion) = motion {
+            popover = popover.motion(motion);
+        }
         all = all.child(
-            Popover::new(id)
+            popover
                 .trigger(trigger("trigger", text))
                 .placement(placement)
                 .content(|close, _, cx| {
@@ -202,7 +258,7 @@ fn popover(_: &mut Window, _: &mut App) -> AnyElement {
                 }),
         );
     }
-    all.into_any_element()
+    column().child(controls).child(all).into_any_element()
 }
 
 fn popconfirm(_: &mut Window, _: &mut App) -> AnyElement {
@@ -297,18 +353,28 @@ fn menu_items() -> Vec<MenuItem> {
     ]
 }
 
-fn dropdown(_: &mut Window, _: &mut App) -> AnyElement {
-    row()
+fn dropdown(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (motion, controls) = entrance(window, cx);
+    let menu = |id: &'static str| {
+        let menu = DropdownMenu::new(id).items(menu_items());
+        match motion {
+            Some(motion) => menu.motion(motion),
+            None => menu,
+        }
+    };
+    column()
+        .child(controls)
         .child(
-            DropdownMenu::new("actions")
-                .trigger(trigger("actions-button", "Actions").trailing_icon("chevron-down"))
-                .items(menu_items()),
-        )
-        .child(
-            DropdownMenu::new("end")
-                .placement(Placement::BottomEnd)
-                .trigger(Button::new("dots").icon("ellipsis").variant(ButtonVariant::Ghost))
-                .items(menu_items()),
+            row()
+                .child(
+                    menu("actions")
+                        .trigger(trigger("actions-button", "Actions").trailing_icon("chevron-down")),
+                )
+                .child(
+                    menu("end")
+                        .placement(Placement::BottomEnd)
+                        .trigger(Button::new("dots").icon("ellipsis").variant(ButtonVariant::Ghost)),
+                ),
         )
         .into_any_element()
 }
@@ -369,26 +435,52 @@ fn palette(window: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-fn toasts(_: &mut Window, _: &mut App) -> AnyElement {
-    row()
-        .child(
-            trigger("plain", "Message").on_click(|_, window, cx| {
+fn toasts(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (motion, controls) = entrance(window, cx);
+    let (variant, variants) = choice("variant", ["Surface", "Soft", "Accent"], 0, window, cx);
+    let (corner, corners) = choice(
+        "corner",
+        ["Top left", "Top right", "Low left", "Low right"],
+        3,
+        window,
+        cx,
+    );
+    let mut stack = ToastStack::new("toasts")
+        .variant([ToastVariant::Surface, ToastVariant::Soft, ToastVariant::Accent][variant])
+        .corner(
+            [
+                ToastCorner::TopLeft,
+                ToastCorner::TopRight,
+                ToastCorner::BottomLeft,
+                ToastCorner::BottomRight,
+            ][corner],
+        );
+    if let Some(motion) = motion {
+        stack = stack.motion(motion);
+    }
+    let buttons =
+        row()
+            .child(trigger("plain", "Message").on_click(|_, window, cx| {
                 toast(Toast::new("Draft saved").description("Just now."), window, cx)
-            }),
-        )
-        .child(trigger("success", "Success").on_click(|_, window, cx| say("Upload finished")(window, cx)))
-        .child(trigger("danger", "Error with action").on_click(|_, window, cx| {
-            toast(
-                Toast::new("Could not sync")
-                    .description("The server did not answer.")
-                    .tone(Tone::Danger)
-                    .duration(Duration::from_secs(7))
-                    .action("Retry", say("Synced")),
-                window,
-                cx,
-            )
-        }))
-        .child(ToastStack::new("toasts"))
+            }))
+            .child(trigger("success", "Success").on_click(|_, window, cx| say("Upload finished")(window, cx)))
+            .child(trigger("danger", "Error with action").on_click(|_, window, cx| {
+                toast(
+                    Toast::new("Could not sync")
+                        .description("The server did not answer.")
+                        .tone(Tone::Danger)
+                        .duration(Duration::from_secs(7))
+                        .action("Retry", say("Synced")),
+                    window,
+                    cx,
+                )
+            }))
+            .child(stack);
+    column()
+        .child(controls)
+        .child(variants)
+        .child(corners)
+        .child(buttons)
         .into_any_element()
 }
 

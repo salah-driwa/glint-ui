@@ -7,6 +7,8 @@ pub mod input;
 pub mod motion;
 pub mod overlay;
 pub mod presence;
+pub mod reveal;
+pub mod scroll;
 pub mod state;
 pub mod theme;
 
