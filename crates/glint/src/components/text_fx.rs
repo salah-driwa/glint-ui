@@ -3,7 +3,7 @@
 //! Effects that play once start when first drawn; give them a new id to replay.
 //! With reduced motion every effect shows its finished, still form.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui::{AnimationExt as _, HighlightStyle, StyledText};
 

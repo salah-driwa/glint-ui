@@ -15,6 +15,14 @@ gpui_platform = "=0.3.0"
 gpui-kit = "=1.0.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 smallvec = "1"
+web-time = "1"
+
+[workspace.lints.clippy]
+# GPUI callback and element types are long by nature.
+type_complexity = "allow"
+# Indexing several parallel arrays reads better than zipping them.
+needless_range_loop = "allow"
+too_many_arguments = "allow"
 
 [profile.dev.package."*"]
 opt-level = 2

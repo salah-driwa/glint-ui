@@ -4,7 +4,8 @@
 //! is UTC; pass `utc_offset` (in minutes) where local time matters.
 
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{AnimationExt as _, Div, KeyDownEvent, MouseDownEvent, ScrollDelta, ScrollEvent, Stateful};
 
@@ -501,16 +502,16 @@ impl RenderOnce for Calendar {
                     let disabled = self.min.is_some_and(|m| date < m) || self.max.is_some_and(|m| date > m);
                     let (mut chosen, mut in_band, mut band_start, mut band_end) =
                         (self.selected == Some(date), false, false, false);
-                    if let Some(range) = self.range {
-                        if let Some(a) = range.start {
-                            // Until the second click, preview up to the pointer.
-                            let b = range.end.or(hover).unwrap_or(a);
-                            let (lo, hi) = (a.min(b), a.max(b));
-                            chosen = date == a || range.end == Some(date);
-                            in_band = lo != hi && date >= lo && date <= hi;
-                            band_start = date == lo;
-                            band_end = date == hi;
-                        }
+                    if let Some(range) = self.range
+                        && let Some(a) = range.start
+                    {
+                        // Until the second click, preview up to the pointer.
+                        let b = range.end.or(hover).unwrap_or(a);
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        chosen = date == a || range.end == Some(date);
+                        in_band = lo != hi && date >= lo && date <= hi;
+                        band_start = date == lo;
+                        band_end = date == hi;
                     }
                     let on_select = self.on_select.clone();
                     let on_range = self.on_range.clone();
@@ -1932,5 +1933,26 @@ impl RenderOnce for Clock {
                 draw::disc(window, c, 4.5, accent);
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Date;
+
+    #[test]
+    fn day_numbers_round_trip_over_leap_years() {
+        assert_eq!(Date::new(1970, 1, 1).to_days(), 0);
+        for days in -800..30_000 {
+            assert_eq!(Date::from_days(days).to_days(), days);
+        }
+    }
+
+    #[test]
+    fn february_follows_the_leap_rule() {
+        assert_eq!(Date::days_in(2024, 2), 29);
+        assert_eq!(Date::days_in(2100, 2), 28);
+        assert_eq!(Date::days_in(2000, 2), 29);
+        assert_eq!(Date::new(2025, 2, 31).day, 28);
     }
 }

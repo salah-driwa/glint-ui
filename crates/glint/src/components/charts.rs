@@ -10,7 +10,8 @@
 
 use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use gpui::{
     Animation, AnimationExt as _, Background, ContentMask, Div, MouseMoveEvent, PathBuilder, Stateful,
@@ -2827,7 +2828,7 @@ impl RenderOnce for CandlestickChart {
             window,
             cx,
         );
-        for (c, v) in self.candles.iter_mut().zip(glided.chunks_exact(4)) {
+        for (c, v) in self.candles.iter_mut().zip(glided.as_chunks::<4>().0) {
             (c.open, c.high, c.low, c.close) = (v[0], v[1], v[2], v[3]);
         }
         let candles = Rc::new(self.candles);

@@ -10,3 +10,7 @@ gpui.workspace = true
 gpui-kit.workspace = true
 image.workspace = true
 smallvec.workspace = true
+web-time.workspace = true
+
+[lints]
+workspace = true

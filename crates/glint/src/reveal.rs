@@ -7,9 +7,11 @@
 
 use std::time::Duration;
 
+use web_time::Instant;
+
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ElementId, Global, IntoElement, ParentElement, RenderOnce,
-    Styled, Window, canvas, div, px,
+    Animation, AnyElement, App, Bounds, Element, ElementId, Global, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, ParentElement, Pixels, RenderOnce, Styled, Window, canvas, div, px,
 };
 
 use crate::{
@@ -186,6 +188,10 @@ impl Motion {
         (self.delay_ms + self.duration_ms + after).max(1)
     }
 
+    pub(crate) fn length_ms(&self, count: usize) -> u64 {
+        self.total_ms(count)
+    }
+
     /// The clock for `count` items; pass its value to `progress`.
     pub fn animation(&self, count: usize) -> Animation {
         Animation::new(Duration::from_millis(self.total_ms(count)))
@@ -270,6 +276,8 @@ pub fn replay(cx: &mut App) {
 
 /// Whether a component has been on screen, and the id its entrance should use.
 pub struct OnView {
+    /// The component being watched.
+    pub id: ElementId,
     seen: gpui::Entity<bool>,
     pub shown: bool,
     /// Changes when the entrance should start again.
@@ -314,9 +322,105 @@ pub fn on_view(id: &ElementId, window: &mut Window, cx: &mut App) -> OnView {
     let shown = *seen.read(cx);
     let round = all(cx).round;
     OnView {
+        id: id.clone(),
         seen,
         shown,
         key: sub_id(id, format!("reveal-{round}-{shown}")),
+    }
+}
+
+/// Like GPUI's `with_animation`, but the element id never changes, so state held by children
+/// survives a replay. The clock restarts when `key` changes and `f` gets 0 to 1 over `ms`.
+pub(crate) fn played<E: IntoElement + 'static>(
+    element: E,
+    id: ElementId,
+    key: ElementId,
+    ms: u64,
+    f: impl Fn(E, f32) -> E + 'static,
+) -> Played<E> {
+    Played {
+        id,
+        key,
+        ms,
+        element: Some(element),
+        animator: Box::new(f),
+    }
+}
+
+pub(crate) struct Played<E> {
+    id: ElementId,
+    key: ElementId,
+    ms: u64,
+    element: Option<E>,
+    animator: Box<dyn Fn(E, f32) -> E>,
+}
+
+impl<E: IntoElement + 'static> Element for Played<E> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, AnyElement) {
+        let key = self.key.clone();
+        let started = window.with_element_state(
+            global_id.expect("Played has an id"),
+            |state: Option<(ElementId, Instant)>, _| {
+                let state = match state {
+                    Some((old, start)) if old == key => (old, start),
+                    _ => (key, Instant::now()),
+                };
+                (state.1, state)
+            },
+        );
+        let t = if cx.reduce_motion() {
+            1.0
+        } else {
+            (started.elapsed().as_secs_f32() * 1000.0 / self.ms.max(1) as f32).min(1.0)
+        };
+        if t < 1.0 {
+            window.request_animation_frame();
+        }
+        let element = self.element.take().expect("laid out once");
+        let mut element = (self.animator)(element, t).into_any_element();
+        (element.request_layout(window, cx), element)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut AnyElement,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.paint(window, cx);
     }
 }
 
@@ -365,12 +469,17 @@ impl RenderOnce for Appear {
         let how = self.motion.unwrap_or_else(|| defaults(cx));
         let view = on_view(&self.id, window, cx);
         let (index, count, shown) = (self.index, self.count, view.shown);
+        let body = div().relative().flex_1().children(self.children);
         div()
             .relative()
+            .flex()
+            .flex_col()
             .child(view.probe())
-            .child(div().relative().children(self.children).with_animation(
+            .child(played(
+                body,
+                sub_id(&view.id, "appear"),
                 view.key.clone(),
-                how.animation(count),
+                how.length_ms(count),
                 move |el, t| {
                     let v = if shown {
                         how.progress(t, index, count)
@@ -382,5 +491,44 @@ impl RenderOnce for Appear {
                     how.style(el, v)
                 },
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bezier_keeps_its_ends_and_only_rises() {
+        assert!(bezier(0.2, 0.7, 0.2, 1.0, 0.0).abs() < 1e-3);
+        assert!((bezier(0.2, 0.7, 0.2, 1.0, 1.0) - 1.0).abs() < 1e-3);
+        let steps: Vec<f32> = (0..=20).map(|i| Easing::Smooth.apply(i as f32 / 20.0)).collect();
+        assert!(steps.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    #[test]
+    fn every_easing_starts_at_zero_and_ends_at_one() {
+        for easing in Easing::ALL {
+            assert!(easing.apply(0.0).abs() < 0.01, "{}", easing.name());
+            assert!((easing.apply(1.0) - 1.0).abs() < 0.01, "{}", easing.name());
+        }
+    }
+
+    #[test]
+    fn later_items_wait_for_the_stagger() {
+        let how = Motion::default()
+            .easing(Easing::Linear)
+            .delay(0)
+            .duration(100)
+            .stagger(100);
+        // Halfway through a 200 ms run of two items: the first has landed, the second starts.
+        assert!((how.progress(0.5, 0, 2) - 1.0).abs() < 1e-3);
+        assert!(how.progress(0.5, 1, 2).abs() < 1e-3);
+        assert!((how.progress(1.0, 1, 2) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn no_entrance_is_already_finished() {
+        assert_eq!(Motion::new(Entrance::None).progress(0.0, 3, 5), 1.0);
     }
 }

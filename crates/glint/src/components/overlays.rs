@@ -3,15 +3,13 @@
 //! Every dismissable overlay joins one stack. Only the top one hears Escape, the arrow keys
 //! and outside clicks, so nested overlays close one at a time.
 
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
     AnimationExt as _, Div, DragMoveEvent, Empty, Global, MouseDownEvent, MouseUpEvent, Render, ScrollHandle,
     SpringConfig, Subscription, WeakEntity,
 };
+use web_time::Instant;
 
 use crate::components::button::{Button, ButtonVariant, Size};
 use crate::input::{Input, text_state};

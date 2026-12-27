@@ -81,7 +81,7 @@ impl Raster {
     pub fn fill(&mut self, mut shade: impl FnMut(f32, f32) -> Color) {
         let (w, h) = (self.width as f32, self.height as f32);
         let width = self.width as usize;
-        for (ix, px) in self.data.chunks_exact_mut(4).enumerate() {
+        for (ix, px) in self.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let u = ((ix % width) as f32 + 0.5) / w;
             let v = ((ix / width) as f32 + 0.5) / h;
             let [r, g, b, a] = shade(u, v);

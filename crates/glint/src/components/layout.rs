@@ -4,14 +4,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnimationElement, AnimationExt as _, BoxShadow, ClickEvent, Div, DragMoveEvent, Render, ScrollHandle,
-    Stateful, prelude::*,
+    AnimationExt as _, BoxShadow, ClickEvent, Div, DragMoveEvent, Render, ScrollHandle, Stateful, prelude::*,
 };
 
 use crate::components::button::{Button, ButtonVariant, Size};
 use crate::prelude::*;
 use crate::presence::presence;
 use crate::reveal::{Appear, Easing, Entrance, Motion, OnView, defaults, on_view};
+use crate::reveal::{Played, played};
 use crate::scroll::{Scrollbar, ScrollbarStyle};
 use crate::state::{keyed, sub_id, update};
 
@@ -62,11 +62,13 @@ pub(crate) fn arrive<E: Styled + IntoElement + 'static>(
     ix: usize,
     count: usize,
     el: E,
-) -> AnimationElement<E> {
+) -> Played<E> {
     let shown = view.shown;
-    el.with_animation(
+    played(
+        el,
+        sub_id(&view.id, &part),
         sub_id(&view.key, part),
-        how.animation(count.clamp(1, STAGGER_CAP)),
+        how.length_ms(count.clamp(1, STAGGER_CAP)),
         move |el, t| how.style(el, arrived(how, shown, t, ix, count)),
     )
 }

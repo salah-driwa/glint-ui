@@ -2,7 +2,8 @@
 //!
 //! Anything that moves by itself stops when the user asks for reduced motion.
 
-use std::{f32::consts::PI, rc::Rc, time::Instant};
+use std::{f32::consts::PI, rc::Rc};
+use web_time::Instant;
 
 use gpui::{AnimationExt as _, BoxShadow, ContentMask, DragMoveEvent, Empty, PathBuilder, fill};
 

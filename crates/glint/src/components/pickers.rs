@@ -935,11 +935,11 @@ impl RenderOnce for Combobox {
             .capture_action(move |_: &MoveUp, _, cx| up(cx))
             .capture_action(move |_: &Enter, window, cx| {
                 let (menu, matches, pick) = &enter;
-                if menu.read(cx).open {
-                    if let Some(&i) = matches.get(highlight) {
-                        pick(i, window, cx);
-                        cx.stop_propagation();
-                    }
+                if menu.read(cx).open
+                    && let Some(&i) = matches.get(highlight)
+                {
+                    pick(i, window, cx);
+                    cx.stop_propagation();
                 }
             })
             .capture_action(move |_: &Escape, _, cx| {
@@ -1987,11 +1987,12 @@ impl RenderOnce for Mentions {
             .capture_action(move |_: &MoveUp, _, cx| up(cx))
             .capture_action(move |_: &Enter, window, cx| {
                 let (menu, matches, pick) = &enter;
-                if open && menu.read(cx).open {
-                    if let Some(name) = matches.get(highlight) {
-                        pick(name.clone(), window, cx);
-                        cx.stop_propagation();
-                    }
+                if open
+                    && menu.read(cx).open
+                    && let Some(name) = matches.get(highlight)
+                {
+                    pick(name.clone(), window, cx);
+                    cx.stop_propagation();
                 }
             })
             .capture_action(move |_: &Escape, _, cx| {

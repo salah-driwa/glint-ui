@@ -1,9 +1,6 @@
 //! Moving around an app: tabs, bars, menus and the markers that glide between choices.
 
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{rc::Rc, time::Duration};
 
 use gpui::{AnimationExt as _, Div, MouseMoveEvent, PathBuilder, ScrollHandle};
 
@@ -15,6 +12,7 @@ use crate::overlay::trigger_bounds;
 use crate::prelude::*;
 use crate::presence::presence;
 use crate::state::{keyed, sub_id, update};
+use web_time::Instant;
 
 // ---------------------------------------------------------------------------------------------
 // Shared pieces

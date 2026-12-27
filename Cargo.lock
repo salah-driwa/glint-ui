@@ -1842,6 +1842,7 @@ dependencies = [
  "gpui",
  "gpui-kit",
  "gpui_platform",
+ "web-time",
 ]
 
 [[package]]
@@ -1930,6 +1931,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "smallvec",
+ "web-time",
 ]
 
 [[package]]
