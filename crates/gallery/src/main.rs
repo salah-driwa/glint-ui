@@ -4,6 +4,8 @@
 
 mod demo;
 mod pages;
+#[cfg(target_family = "wasm")]
+mod web;
 
 use glint::{
     components::{
@@ -24,15 +26,16 @@ struct Gallery {
     page: usize,
     search: Entity<InputState>,
     scroll: ScrollHandle,
+    /// Show only the demo of this name: the website puts one in each preview.
+    only: Option<String>,
 }
 
 impl Gallery {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search components"));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        // `GLINT_PAGE=3` opens on the fourth page.
-        let page = std::env::var("GLINT_PAGE")
-            .ok()
+        // `GLINT_PAGE=3` (`?page=3` in a browser) opens on the fourth page.
+        let page = setting("page")
             .and_then(|v| v.parse().ok())
             .filter(|ix| *ix < PAGES.len())
             .unwrap_or(0);
@@ -40,6 +43,7 @@ impl Gallery {
             page,
             search,
             scroll: ScrollHandle::new(),
+            only: setting("demo"),
         }
     }
 
@@ -142,10 +146,13 @@ impl Gallery {
         let query = self.search.read(cx).value().to_lowercase();
         let mut found = Vec::new();
         for (ix, page) in PAGES.iter().enumerate() {
-            if query.is_empty() && ix != self.page {
+            if self.only.is_none() && query.is_empty() && ix != self.page {
                 continue;
             }
             for demo in (page.demos)() {
+                if self.only.as_deref().is_some_and(|only| only != demo.name) {
+                    continue;
+                }
                 if query.is_empty()
                     || demo.name.to_lowercase().contains(&query)
                     || demo.summary.to_lowercase().contains(&query)
@@ -160,12 +167,16 @@ impl Gallery {
         } else {
             format!("{} results", found.len())
         };
-        let mut body = div().flex().flex_col().gap_4().p_6().child(
-            div()
-                .text_size(px(24.0))
-                .font_weight(FontWeight::BOLD)
-                .child(heading),
-        );
+        let single = self.only.is_some();
+        let mut body = div().flex().flex_col().gap_4().p_6();
+        if !single {
+            body = body.child(
+                div()
+                    .text_size(px(24.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(heading),
+            );
+        }
         for (title, demo) in found {
             let id = SharedString::from(format!("{title}/{}", demo.name));
             let stage = window.with_id(ElementId::Name(id.clone()), |window| (demo.render)(window, cx));
@@ -213,7 +224,7 @@ impl Gallery {
             .flex_1()
             .h_full()
             .min_w_0()
-            .child(toolbar(cx))
+            .when(!single, |d| d.child(toolbar(cx)))
             .child(
                 div()
                     .relative()
@@ -292,31 +303,89 @@ impl gpui::Render for Gallery {
             .text_color(t.fg)
             .text_size(px(13.0))
             .font_family(t.font_family.clone())
-            .child(self.sidebar(cx))
+            .when(self.only.is_none(), |d| d.child(self.sidebar(cx)))
             .child(self.content(window, cx))
     }
 }
 
+/// A start-up choice: `GLINT_<NAME>` for the app, `?name=` in a browser.
+fn setting(name: &str) -> Option<String> {
+    #[cfg(target_family = "wasm")]
+    return web::query(name);
+    #[cfg(not(target_family = "wasm"))]
+    std::env::var(format!("GLINT_{}", name.to_uppercase())).ok()
+}
+
+/// `GLINT_MANIFEST=list.json` writes the list of demos and quits; the website is built from it.
+#[cfg(not(target_family = "wasm"))]
+fn write_manifest(path: &str) -> std::io::Result<()> {
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut entries = Vec::new();
+    for page in PAGES {
+        for demo in (page.demos)() {
+            entries.push(format!(
+                "{{\"group\":{},\"page\":{},\"name\":{},\"summary\":{}}}",
+                quote(page.group),
+                quote(page.title),
+                quote(demo.name),
+                quote(demo.summary)
+            ));
+        }
+    }
+    std::fs::write(path, format!("[\n{}\n]\n", entries.join(",\n")))
+}
+
 fn main() {
-    gpui_platform::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx| {
-            glint::init(cx);
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1200.0), px(820.0)),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Glint gallery".into()),
-                    ..Default::default()
-                }),
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(path) = setting("manifest") {
+        if let Err(error) = write_manifest(&path) {
+            eprintln!("could not write {path}: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(target_family = "wasm")]
+    let (app, assets) = {
+        gpui_platform::web_init();
+        (
+            gpui_platform::single_threaded_web(),
+            gpui_kit::assets::Assets::new(web::base_url()),
+        )
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let (app, assets) = (gpui_platform::application(), gpui_kit::assets::AllAssets);
+
+    app.with_assets(assets).run(|cx| {
+        #[cfg(target_family = "wasm")]
+        if let Err(error) = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../fonts/InterVariable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../fonts/InterVariable-Italic.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../fonts/FiraMono-Medium.ttf")),
+            // GPUI falls back to this one for any font that is missing.
+            std::borrow::Cow::Borrowed(include_bytes!("../fonts/NotoSans-Regular.ttf")),
+        ]) {
+            eprintln!("could not add fonts: {error}");
+        }
+        glint::init(cx);
+        if setting("theme").as_deref() == Some("light") {
+            theme::set_mode(Mode::Light, cx);
+        }
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1200.0), px(820.0)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Glint gallery".into()),
                 ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Gallery::new(window, cx)))
-                .detach_and_log_err(cx);
-            cx.activate(true);
-        });
+            }),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Gallery::new(window, cx)))
+            .detach_and_log_err(cx);
+        cx.activate(true);
+    });
 }

@@ -5,7 +5,9 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use gpui::{AnimationExt as _, AssetSource, ClickEvent, KeyDownEvent, ScrollHandle, Stateful, prelude::*};
+#[cfg(not(target_family = "wasm"))]
+use gpui::AssetSource;
+use gpui::{AnimationExt as _, ClickEvent, KeyDownEvent, ScrollHandle, Stateful, prelude::*};
 use gpui_kit::component::input::{Enter, Escape, MoveDown, MoveUp};
 
 use crate::components::button::{Button, ButtonVariant, Size};
@@ -2126,9 +2128,12 @@ const MAX_RESULTS: usize = 80;
 fn all_icons() -> &'static [SharedString] {
     static NAMES: OnceLock<Vec<SharedString>> = OnceLock::new();
     NAMES.get_or_init(|| {
-        let mut names: Vec<SharedString> = gpui_kit::assets::AllAssets
-            .list("icons/")
-            .unwrap_or_default()
+        // A browser fetches icons one by one and cannot list them.
+        #[cfg(target_family = "wasm")]
+        let paths: Vec<SharedString> = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
+        let paths = gpui_kit::assets::AllAssets.list("icons/").unwrap_or_default();
+        let mut names: Vec<SharedString> = paths
             .iter()
             .filter_map(|path| path.strip_prefix("icons/")?.strip_suffix(".svg"))
             .map(|name| SharedString::from(name.to_string()))

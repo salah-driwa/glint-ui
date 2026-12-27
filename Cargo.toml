@@ -11,8 +11,9 @@ license = "MIT"
 [workspace.dependencies]
 glint = { path = "crates/glint" }
 gpui = "=0.3.0"
-gpui_platform = "=0.3.0"
-gpui-kit = "=1.0.0"
+# No web threads: they need a nightly compiler and special server headers.
+gpui_platform = { version = "=0.3.0", default-features = false }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 smallvec = "1"
 web-time = "1"

@@ -3,6 +3,17 @@
 use gpui::{App, BoxShadow, Global, Hsla, SharedString, hsla, point, px, rgb};
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 
+#[cfg(not(target_family = "wasm"))]
+const SANS: &str = "Segoe UI";
+#[cfg(not(target_family = "wasm"))]
+const MONO: &str = "Consolas";
+
+// A browser offers no system fonts: the app must add these two with `text_system().add_fonts`.
+#[cfg(target_family = "wasm")]
+const SANS: &str = "Inter Variable";
+#[cfg(target_family = "wasm")]
+const MONO: &str = "Fira Mono";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Light,
@@ -123,8 +134,8 @@ impl Theme {
             danger: pick(0xf0555c, 0xd23a42),
             info: pick(0x4aa8ff, 0x1c7ed6),
             radius: 10.0,
-            font_family: "Segoe UI".into(),
-            mono_family: "Consolas".into(),
+            font_family: SANS.into(),
+            mono_family: MONO.into(),
         }
     }
 
@@ -231,6 +242,10 @@ pub fn set(theme: Theme, cx: &mut App) {
     };
     cx.set_global(theme);
     KitTheme::change(kit, None, cx);
+    // The kit's inputs have their own font choice, which may not exist here.
+    let kit_theme = KitTheme::global_mut(cx);
+    kit_theme.font_family = SANS.into();
+    kit_theme.mono_font_family = MONO.into();
     cx.refresh_windows();
 }
 
