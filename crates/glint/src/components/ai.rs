@@ -3,9 +3,10 @@
 //! All text is shown as it is given; for rich answers pass a
 //! [`Markdown`](crate::components::text::Markdown) view to [`ChatBubble`] as a child.
 
+use web_time::Instant;
 use std::{
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use gpui::{

@@ -1,5 +1,6 @@
 //! A small CPU shader engine. GPUI 0.3.0 has no custom shaders, so a Rust function paints a
-//! low-resolution picture on the background executor and the picture is stretched with `img`.
+//! picture on the background executor and the picture is stretched with `img`. The picture is
+//! as fine as the machine can paint in time, and coarser when it cannot.
 //!
 //! ```ignore
 //! Shader::new("sky", |u, v, t| [u, v, 0.5 + 0.5 * t.sin(), 1.0]).w_full().h(px(200.0))
@@ -13,9 +14,10 @@ mod effects;
 mod glass;
 mod noise;
 
+use web_time::Instant;
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use gpui::{ObjectFit, RenderImage, StyleRefinement, img};
@@ -30,7 +32,17 @@ pub use effects::{Effect, Palette};
 pub type Color = [f32; 4];
 
 /// The most pixels one frame may hold; larger areas are drawn coarser.
-const MAX_PIXELS: f32 = 90_000.0;
+const MAX_PIXELS: f32 = if cfg!(target_family = "wasm") {
+    250_000.0
+} else {
+    600_000.0
+};
+/// Seconds one frame may take to paint. A browser paints on the thread that draws the app.
+const BUDGET: f32 = if cfg!(target_family = "wasm") {
+    0.012
+} else {
+    0.025
+};
 /// The moment shown when motion is off.
 const STILL: f32 = 7.3;
 
@@ -131,6 +143,8 @@ pub type Program = Arc<dyn Fn(&Tick, &mut Raster) + Send + Sync + 'static>;
 struct Live {
     image: Option<Arc<RenderImage>>,
     busy: bool,
+    /// From 0, the coarsest picture, to 1, one painted pixel a screen pixel.
+    quality: f32,
     start: Instant,
     last: Option<Instant>,
     /// Size and redraw key of the picture on screen.
@@ -196,7 +210,8 @@ impl Shader {
         Self::from_source(id, Source::Effect(effect))
     }
 
-    /// Screen pixels per painted pixel. Larger is faster and softer.
+    /// Screen pixels per painted pixel, fixed. Larger is faster and softer. Without it the
+    /// picture is as fine as can be painted in time.
     pub fn cell(mut self, cell: f32) -> Self {
         self.cell = Some(cell.max(1.0));
         self
@@ -245,13 +260,22 @@ impl ParentElement for Shader {
 
 impl RenderOnce for Shader {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (program, cell, key) = match self.source {
-            Source::Custom(program) => (program, self.cell.unwrap_or(4.0), self.redraw_key),
+        // The coarsest and the finest cell to paint with.
+        let (program, coarse, fine, key) = match self.source {
+            Source::Custom(program) => {
+                let (coarse, fine) = self.cell.map_or((4.0, 1.0), |c| (c, c));
+                (program, coarse, fine, self.redraw_key)
+            }
             Source::Effect(effect) => {
                 let palette = Palette::from_theme(cx.theme());
+                // Grain and dither are meant to be seen as dots.
+                let dotted = matches!(effect, Effect::Grain | Effect::Dither);
+                let fine = if dotted { effect.cell() } else { 1.0 };
+                let (coarse, fine) = self.cell.map_or((effect.cell(), fine), |c| (c, c));
                 (
                     effect.program(palette),
-                    self.cell.unwrap_or(effect.cell()),
+                    coarse,
+                    fine,
                     self.redraw_key ^ palette.key() ^ effect as u64,
                 )
             }
@@ -267,6 +291,7 @@ impl RenderOnce for Shader {
             Live {
                 image: None,
                 busy: false,
+                quality: 0.5,
                 start: Instant::now(),
                 last: None,
                 drawn: None,
@@ -287,6 +312,9 @@ impl RenderOnce for Shader {
                 if wide < 1.0 || tall < 1.0 {
                     return;
                 }
+                // A still picture is painted once, so it can be the finest.
+                let quality = if animating { live.read(cx).quality } else { 1.0 };
+                let cell = coarse * (fine / coarse).powf(quality);
                 let (mut w, mut h) = (wide / cell, tall / cell);
                 if w * h > MAX_PIXELS {
                     let k = (MAX_PIXELS / (w * h)).sqrt();
@@ -325,12 +353,13 @@ impl RenderOnce for Shader {
                             cx.background_executor().timer(delay).await;
                         }
                         let began = Instant::now();
-                        let image = cx
+                        let (image, took) = cx
                             .background_executor()
                             .spawn(async move {
+                                let began = Instant::now();
                                 let mut raster = Raster::new(w, h);
                                 program(&tick, &mut raster);
-                                raster.finish()
+                                (raster.finish(), began.elapsed().as_secs_f32())
                             })
                             .await;
                         cx.update(|window, cx| {
@@ -341,6 +370,11 @@ impl RenderOnce for Shader {
                             update(&live, cx, |s| {
                                 s.image = image;
                                 s.busy = false;
+                                if took > BUDGET {
+                                    s.quality = (s.quality - 0.15).max(0.0);
+                                } else if took < BUDGET * 0.5 {
+                                    s.quality = (s.quality + 0.1).min(1.0);
+                                }
                                 s.last = Some(began);
                                 s.drawn = Some(stamp);
                             });

@@ -8,14 +8,25 @@ pub fn hash(x: i32, y: i32) -> f32 {
     (n & 0xffff) as f32 / 65535.0
 }
 
-/// Smooth noise from 0 to 1.
+/// How strongly the grid point's slope, in a "random" direction, pulls at an offset from it.
+fn slope(x: i32, y: i32, dx: f32, dy: f32) -> f32 {
+    let (sin, cos) = (hash(x, y) * std::f32::consts::TAU).sin_cos();
+    cos * dx + sin * dy
+}
+
+/// Smooth noise from 0 to 1. Gradient noise: blending fixed values per grid point instead
+/// shows the grid as square blotches.
 pub fn value(x: f32, y: f32) -> f32 {
     let (ix, iy) = (x.floor() as i32, y.floor() as i32);
     let (fx, fy) = (x - x.floor(), y - y.floor());
-    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
-    let top = hash(ix, iy) + (hash(ix + 1, iy) - hash(ix, iy)) * sx;
-    let bottom = hash(ix, iy + 1) + (hash(ix + 1, iy + 1) - hash(ix, iy + 1)) * sx;
-    top + (bottom - top) * sy
+    let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let (sx, sy) = (fade(fx), fade(fy));
+    let (a, b) = (slope(ix, iy, fx, fy), slope(ix + 1, iy, fx - 1.0, fy));
+    let c = slope(ix, iy + 1, fx, fy - 1.0);
+    let d = slope(ix + 1, iy + 1, fx - 1.0, fy - 1.0);
+    let top = a + (b - a) * sx;
+    let bottom = c + (d - c) * sx;
+    (0.5 + (top + (bottom - top) * sy) * 0.9).clamp(0.0, 1.0)
 }
 
 /// Three layers of noise, 0 to 1.

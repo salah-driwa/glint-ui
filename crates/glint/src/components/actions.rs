@@ -1,8 +1,9 @@
 //! Buttons beyond the basic one: groups, toggles, speed dial, and buttons with motion.
 
+use web_time::Instant;
 use std::{
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use gpui::{Animation, AnimationExt as _, ClipboardItem, Empty, PathBuilder, Render, prelude::*};
