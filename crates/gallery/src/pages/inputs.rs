@@ -1,3 +1,4 @@
+use glint::components::workbench::{CodeEditor, Label};
 use std::path::PathBuf;
 
 use glint::{
@@ -36,6 +37,8 @@ pub fn demos() -> Vec<Demo> {
         demo("SignaturePad", "Sign with the mouse", signature),
         demo("ColorPicker", "Square, hue bar, hex and presets", color_picker),
         demo("ColorSwatches", "Dots with a spring ring", swatches),
+        demo("Label", "Names a control; required or optional", labels),
+        demo("CodeEditor", "Line numbers, indent guides and search", code_editor),
     ]
 }
 
@@ -350,5 +353,22 @@ fn swatches(window: &mut Window, cx: &mut App) -> AnyElement {
                     update(&chosen, cx, |s| *s = i)
                 }),
         )
+        .into_any_element()
+}
+
+fn labels(_: &mut Window, _: &mut App) -> AnyElement {
+    column()
+        .child(Label::new("Email").required())
+        .child(Label::new("Company").note("optional"))
+        .child(Label::new("Password").icon("lock"))
+        .child(Label::new("Disabled").disabled())
+        .into_any_element()
+}
+
+fn code_editor(_: &mut Window, _: &mut App) -> AnyElement {
+    CodeEditor::new("editor")
+        .title("main.rs")
+        .language("rust")
+        .default_value("fn main() {\n    let parts = vec![\"wing\", \"rib\"];\n    for part in &parts {\n        println!(\"{part}\");\n    }\n}\n")
         .into_any_element()
 }

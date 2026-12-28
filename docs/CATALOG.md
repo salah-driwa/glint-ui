@@ -73,6 +73,13 @@ ChatBubble, MessageList, PromptInput, SuggestionChips, ThinkingIndicator, Stream
 ReasoningPanel, ToolCallCard, PlanSteps, SourcesList, InlineCitation, ModelSelector,
 Terminal, TestResults, VoicePill (BoardLocal)
 
+## workbench (`components/workbench.rs`)
+Label, Picture (loading and fallback), Attachment (upload states), Marker, Autocomplete, Toolbar,
+StatusBar, Settings, Questionnaire, CodeEditor (the kit's editor; no language colours without its
+tree-sitter features), DockLayout (the kit's dock: tabs, splits, resizing, zoom)
+
+`MenuItem` also has `.link(url)` and `.content(..)` rows, and long menus scroll.
+
 ## Left out on purpose
 3D globe and model viewers, 3D tilt and card perspective, text on a curve, warped or morphing text,
 webcam and video effects, image distortion, CSS-only utilities, form-state libraries, router links.

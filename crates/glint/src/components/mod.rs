@@ -15,3 +15,4 @@ pub mod navigation;
 pub mod overlays;
 pub mod pickers;
 pub mod text_fx;
+pub mod workbench;

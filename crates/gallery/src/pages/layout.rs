@@ -1,3 +1,7 @@
+use glint::components::{
+    controls::Switch,
+    workbench::{DockLayout, DockSide, SettingRow, Settings},
+};
 use glint::{
     components::{button::*, controls::Slider, layout::*},
     prelude::*,
@@ -31,6 +35,8 @@ pub fn demos() -> Vec<Demo> {
         demo("Collapsible", "Any content, opened and closed", collapsible),
         demo("Spoiler", "Show more, show less", spoiler),
         demo("DeviceFrame", "A phone and a browser window", device),
+        demo("Settings", "Pages down the side, rows beside them", settings),
+        demo("DockLayout", "Drag tabs between areas, drag edges to resize", dock_layout),
     ]
 }
 
@@ -453,5 +459,42 @@ fn device(_window: &mut Window, cx: &mut App) -> AnyElement {
                 .size(420.0, 260.0)
                 .child(column().p_3().child(block("Page", 180.0, cx))),
         )
+        .into_any_element()
+}
+
+fn settings(window: &mut Window, cx: &mut App) -> AnyElement {
+    let flags = keyed("flags", window, cx, || [true, false, true, false]);
+    let now = *flags.read(cx);
+    let switch = |ix: usize| {
+        let flags = flags.clone();
+        Switch::new(("flag", ix))
+            .checked(now[ix])
+            .on_change(move |on, _, cx| {
+                let on = *on;
+                update(&flags, cx, |f| f[ix] = on)
+            })
+    };
+    Settings::new("settings")
+        .page("Appearance", "palette", [
+            SettingRow::new("Dark mode", switch(0)).description("Easier on the eyes at night"),
+            SettingRow::new("Compact rows", switch(1)).description("Fit more on the screen"),
+        ])
+        .page("Notifications", "bell", [
+            SettingRow::new("Desktop alerts", switch(2)),
+            SettingRow::new("Sounds", switch(3)).description("Play a sound for new messages"),
+        ])
+        .into_any_element()
+}
+
+fn dock_layout(_: &mut Window, _: &mut App) -> AnyElement {
+    let lines = |items: &'static [&'static str]| {
+        move |_: &mut Window, _: &mut App| column().gap(px(4.0)).children(items.iter().map(|i| div().child(*i)))
+    };
+    DockLayout::new("dock")
+        .panel(DockSide::Left, "Files", lines(&["src", "  main.rs", "  lib.rs", "Cargo.toml"]))
+        .panel(DockSide::Center, "Editor", lines(&["fn main() {", "    run();", "}"]))
+        .panel(DockSide::Right, "Outline", lines(&["main", "run"]))
+        .panel(DockSide::Bottom, "Terminal", lines(&["$ cargo run", "Finished in 2.1s"]))
+        .panel(DockSide::Bottom, "Problems", lines(&["No problems"]))
         .into_any_element()
 }

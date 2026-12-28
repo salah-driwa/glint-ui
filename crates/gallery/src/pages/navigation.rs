@@ -1,3 +1,4 @@
+use glint::components::workbench::{StatusBar, StatusItem, Toolbar};
 use glint::{
     components::{navigation::*, overlays::MenuItem},
     prelude::*,
@@ -21,6 +22,8 @@ pub fn demos() -> Vec<Demo> {
         demo("BottomNav", "The tab bar of a phone screen", bottom_nav),
         demo("Burger", "Lines that turn into a cross", burger),
         demo("BackToTop", "Scroll the list, then ride back up", back_to_top),
+        demo("Toolbar", "Icon tools with tooltips and toggles", toolbar),
+        demo("StatusBar", "The strip at the bottom of a window", status_bar),
     ]
 }
 
@@ -290,5 +293,53 @@ fn back_to_top(window: &mut Window, cx: &mut App) -> AnyElement {
         .border_color(t.border)
         .child(list)
         .child(BackToTop::new("top", &scroll).threshold(80.0))
+        .into_any_element()
+}
+
+fn toolbar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let on = keyed("on", window, cx, || vec![0usize]);
+    let active = on.read(cx).clone();
+    column()
+        .h(px(90.0))
+        .justify_end()
+        .items_start()
+        .child(
+            Toolbar::new("tools")
+                .tool("star", "Favourite")
+                .tool("eye", "Preview")
+                .tool("bell", "Notify")
+                .divider()
+                .tool("copy", "Copy")
+                .tool("search", "Find")
+                .active(active)
+                .on_action(move |ix, _, cx| {
+                    let ix = *ix;
+                    update(&on, cx, |on| {
+                        match on.iter().position(|v| *v == ix) {
+                            Some(at) => {
+                                on.remove(at);
+                            }
+                            None => on.push(ix),
+                        }
+                    })
+                }),
+        )
+        .into_any_element()
+}
+
+fn status_bar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let problems = keyed("problems", window, cx, || 2usize);
+    let count = *problems.read(cx);
+    StatusBar::new("status")
+        .left(StatusItem::new("main").icon("folder"))
+        .left(
+            StatusItem::new(format!("{count} problems"))
+                .icon("triangle-alert")
+                .tone(if count > 0 { Tone::Warning } else { Tone::Success })
+                .on_click(move |_, cx| update(&problems, cx, |p| *p = p.checked_sub(1).unwrap_or(3))),
+        )
+        .right(StatusItem::new("Ln 12, Col 4"))
+        .right(StatusItem::new("UTF-8"))
+        .right(StatusItem::new("Ready").icon("check").tone(Tone::Success))
         .into_any_element()
 }

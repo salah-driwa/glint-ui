@@ -1,3 +1,4 @@
+use glint::components::workbench::{Attachment, Marker, MarkerKind, Questionnaire, Upload};
 use glint::{
     components::{
         ai::*,
@@ -38,6 +39,9 @@ pub fn demos() -> Vec<Demo> {
         demo("Terminal", "Typed output with replay and copy", terminal),
         demo("TestResults", "A test run; open a failure", test_results),
         demo("VoicePill", "The voice capsule from BoardLocal", voice_pill),
+        demo("Attachment", "Files with upload, failure and remove", attachments),
+        demo("Marker", "Quiet rows between messages", markers),
+        demo("Questionnaire", "One question at a time", questionnaire),
     ]
 }
 
@@ -367,5 +371,61 @@ fn voice_pill(window: &mut Window, cx: &mut App) -> AnyElement {
                 .variant(ButtonVariant::Secondary)
                 .on_click(move |_, _, cx| update(&at, cx, |a| *a = (*a + 1) % 5)),
         )
+        .into_any_element()
+}
+
+fn attachments(window: &mut Window, cx: &mut App) -> AnyElement {
+    let gone = keyed("gone", window, cx, Vec::<usize>::new);
+    let retried = keyed("retried", window, cx, || false);
+    let files = [
+        ("brief.pdf", "PDF · 1.2 MB", "file-text", Upload::Done),
+        ("render.png", "Image · 4.8 MB", "image", Upload::Sending(0.62)),
+        ("scan.zip", "ZIP · 31 MB", "file", Upload::Failed("Larger than 20 MB".into())),
+    ];
+    let mut list = column();
+    for (ix, (name, meta, icon, state)) in files.into_iter().enumerate() {
+        if gone.read(cx).contains(&ix) {
+            continue;
+        }
+        let (gone, retried_now) = (gone.clone(), retried.clone());
+        let state = match state {
+            Upload::Failed(_) if *retried.read(cx) => Upload::Sending(0.1),
+            other => other,
+        };
+        list = list.child(
+            Attachment::new(("file", ix), name)
+                .meta(meta)
+                .icon(icon)
+                .state(state)
+                .on_retry(move |_, cx| update(&retried_now, cx, |r| *r = true))
+                .on_remove(move |_, cx| update(&gone, cx, |g| g.push(ix))),
+        );
+    }
+    list.into_any_element()
+}
+
+fn markers(_: &mut Window, _: &mut App) -> AnyElement {
+    column()
+        .w_full()
+        .child(Marker::new("Ana joined the conversation").icon("user"))
+        .child(Marker::new("Today").kind(MarkerKind::Separator))
+        .child(Marker::new("Unread messages").kind(MarkerKind::Separator).tone(Tone::Accent))
+        .child(Marker::new("Messages are end-to-end encrypted").icon("lock").kind(MarkerKind::Bordered))
+        .into_any_element()
+}
+
+fn questionnaire(window: &mut Window, cx: &mut App) -> AnyElement {
+    let sent = keyed("sent", window, cx, || false);
+    let finished = *sent.read(cx);
+    column()
+        .w(px(360.0))
+        .child(
+            Questionnaire::new("plan")
+                .question("What are you building?", ["A desktop tool", "A dashboard", "A game launcher"])
+                .question("Which theme should it use?", ["Dark", "Light", "Follow the system"])
+                .question("How much motion?", ["Lively", "Subtle", "None"])
+                .on_finish(move |_, _, cx| update(&sent, cx, |s| *s = true)),
+        )
+        .when(finished, |d| d.child(label("Answers sent", cx)))
         .into_any_element()
 }

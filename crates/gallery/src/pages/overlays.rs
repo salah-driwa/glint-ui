@@ -344,6 +344,16 @@ fn menu_items() -> Vec<MenuItem> {
             ]),
         ]),
         MenuItem::new("Locked").icon("lock").disabled(true),
+        MenuItem::new("Documentation")
+            .icon("book-open")
+            .link("https://salah-driwa.github.io/glint-site/"),
+        MenuItem::new("Storage").content(|_, cx| {
+            column()
+                .gap(px(3.0))
+                .child(div().child("Storage"))
+                .child(label("6.2 GB of 10 GB used", cx))
+                .into_any_element()
+        }),
         MenuItem::separator(),
         MenuItem::new("Delete")
             .icon("trash")

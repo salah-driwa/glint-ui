@@ -11,7 +11,9 @@ use glint::{
             Checkbox, CheckboxGroup, Chip, RadioGroup, Rating, SegmentedControl, Slider, Stepper, Switch,
         },
         navigation::{Pagination, Tabs},
+        overlays::{DropdownMenu, MenuItem},
         pickers::Select,
+        workbench::{Attachment, Autocomplete, Questionnaire, StatusBar, StatusItem, Toolbar},
     },
     prelude::*,
 };
@@ -355,4 +357,103 @@ fn slider_drags_to_both_ends(app: &mut TestAppContext) {
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
         assert_eq!(*value.borrow(), end);
     }
+}
+
+#[gpui::test]
+fn toolbar_reports_which_tool(app: &mut TestAppContext) {
+    let log = Log::<usize>::default();
+    let l = log.clone();
+    let cx = show(app, move || {
+        let l = l.clone();
+        Toolbar::new("t")
+            .tool("star", "Star")
+            .divider()
+            .tool("copy", "Copy")
+            .on_action(move |ix, _, _| l.borrow_mut().push(*ix))
+    });
+    for wanted in [1, 0] {
+        click_until(cx, || log.borrow().last() == Some(&wanted));
+    }
+}
+
+#[gpui::test]
+fn status_bar_item_and_attachment_remove(app: &mut TestAppContext) {
+    let (status, removed) = (Log::<()>::default(), Log::<()>::default());
+    let (s, r) = (status.clone(), removed.clone());
+    let cx = show(app, move || {
+        let (s, r) = (s.clone(), r.clone());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(StatusBar::new("s").left(StatusItem::new("main").on_click(move |_, _| s.borrow_mut().push(()))))
+            .child(Attachment::new("a", "brief.pdf").on_remove(move |_, _| r.borrow_mut().push(())))
+    });
+    click_until(cx, || !status.borrow().is_empty());
+    click_until(cx, || !removed.borrow().is_empty());
+}
+
+#[gpui::test]
+fn questionnaire_finishes_with_every_answer(app: &mut TestAppContext) {
+    let log = Log::<Vec<SharedString>>::default();
+    let l = log.clone();
+    let cx = show(app, move || {
+        let l = l.clone();
+        Questionnaire::new("q")
+            .question("One?", ["Yes"])
+            .question("Two?", ["No"])
+            .on_finish(move |all, _, _| l.borrow_mut().push(all.clone()))
+    });
+    // Each sweep presses the choice, then Next, then the same again.
+    for _ in 0..4 {
+        for y in (22..300).step_by(6) {
+            for x in (22..680).step_by(12) {
+                if log.borrow().is_empty() {
+                    cx.simulate_click(point(px(x as f32), px(y as f32)), Modifiers::none());
+                }
+            }
+        }
+    }
+    assert_eq!(log.borrow().first().map(Vec::len), Some(2));
+}
+
+#[gpui::test]
+fn autocomplete_takes_the_highlighted_suggestion(app: &mut TestAppContext) {
+    let log = Log::<SharedString>::default();
+    let l = log.clone();
+    let cx = show(app, move || {
+        let l = l.clone();
+        Autocomplete::new("a")
+            .options(["Apple", "Apricot", "Banana"])
+            .on_change(move |v, _, _| l.borrow_mut().push(v.clone()))
+    });
+    cx.simulate_click(point(px(120.0), px(38.0)), Modifiers::none());
+    cx.simulate_input("ap");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(log.borrow().last().map(|v| v.to_string()), Some("Apricot".to_string()));
+}
+
+#[gpui::test]
+fn menu_link_and_custom_rows_open(app: &mut TestAppContext) {
+    let log = Log::<()>::default();
+    let l = log.clone();
+    let cx = show(app, move || {
+        let l = l.clone();
+        DropdownMenu::new("m")
+            .trigger(Button::new("open").label("Open"))
+            .items(vec![
+                MenuItem::new("Docs").link("https://example.com"),
+                MenuItem::new("Own")
+                    .content(|_, _| div().child("Drawn by the app").into_any_element())
+                    .on_select(move |_, _| l.borrow_mut().push(())),
+            ])
+    });
+    let chosen = (60..160).step_by(6).any(|y| {
+        cx.simulate_keystrokes("escape");
+        cx.simulate_click(point(px(40.0), px(36.0)), Modifiers::none());
+        cx.simulate_click(point(px(60.0), px(y as f32)), Modifiers::none());
+        !log.borrow().is_empty()
+    });
+    assert!(chosen, "the custom row could not be clicked");
 }

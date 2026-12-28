@@ -1641,6 +1641,8 @@ pub struct MenuItem {
     selected: bool,
     submenu: Vec<MenuItem>,
     on_select: Option<Handler>,
+    link: bool,
+    content: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
 }
 
 impl MenuItem {
@@ -1655,6 +1657,8 @@ impl MenuItem {
             selected: false,
             submenu: Vec::new(),
             on_select: None,
+            link: false,
+            content: None,
         }
     }
 
@@ -1705,6 +1709,20 @@ impl MenuItem {
 
     pub fn on_select(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(f));
+        self
+    }
+
+    /// Open a web page when chosen.
+    pub fn link(mut self, url: impl Into<SharedString>) -> Self {
+        let url = url.into();
+        self.link = true;
+        self.on_select = Some(Rc::new(move |_, cx| cx.open_url(&url)));
+        self
+    }
+
+    /// Draw your own row in place of the label.
+    pub fn content(mut self, f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+        self.content = Some(Rc::new(f));
         self
     }
 
@@ -1905,6 +1923,10 @@ fn menu_with(
             .p(px(4.0))
             .flex()
             .flex_col()
+            .id(sub_id(id, format!("list-{depth}")))
+            // A menu longer than the window scrolls.
+            .max_h(window.viewport_size().height - px(32.0))
+            .overflow_y_scroll()
             .child(measure(&panels[depth]));
         for (ix, item) in level.iter().enumerate() {
             panel = panel.child(match item.kind {
@@ -1940,7 +1962,9 @@ fn menu_with(
                     div()
                         .id(row_id)
                         .relative()
-                        .h(px(30.0))
+                        .flex_none()
+                        .min_h(px(30.0))
+                        .py(px(4.0))
                         .px(px(8.0))
                         .flex()
                         .items_center()
@@ -1955,7 +1979,13 @@ fn menu_with(
                         .when_some(item.icon.clone(), |d, name| {
                             d.child(Icon::new(name).size(15.0).color(ink))
                         })
-                        .child(div().flex_1().whitespace_nowrap().child(item.label.clone()))
+                        .child(match &item.content {
+                            Some(content) => div().flex_1().child(content(window, cx)),
+                            None => div().flex_1().whitespace_nowrap().child(item.label.clone()),
+                        })
+                        .when(item.link, |d| {
+                            d.child(Icon::new("external-link").size(13.0).color(t.fg_subtle))
+                        })
                         .when_some(item.shortcut.clone(), |d, keys| {
                             d.child(
                                 div()

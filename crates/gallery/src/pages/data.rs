@@ -1,3 +1,4 @@
+use glint::components::workbench::Picture;
 use glint::{
     components::{button::*, data::*, layout::CardVariant},
     prelude::*,
@@ -29,6 +30,7 @@ pub fn demos() -> Vec<Demo> {
         demo("KanbanBoard", "Drag cards between columns", kanban),
         demo("SortableList", "Drag to reorder", sortable),
         demo("SwipeRow", "Drag a row left for actions", swipe),
+        demo("Picture", "An image with loading and fallback states", pictures),
     ]
 }
 
@@ -551,4 +553,15 @@ fn swipe(window: &mut Window, cx: &mut App) -> AnyElement {
         );
     }
     list.child(label(message, cx)).into_any_element()
+}
+
+fn pictures(_: &mut Window, _: &mut App) -> AnyElement {
+    let art = std::sync::Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Svg,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="320"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b7cff"/><stop offset="1" stop-color="#35c4dc"/></linearGradient></defs><rect width="480" height="320" fill="url(#g)"/><circle cx="360" cy="90" r="44" fill="#fff" fill-opacity=".8"/><path d="M0 320 160 140 270 260 340 190 480 320Z" fill="#1b1740"/></svg>"##.to_vec(),
+    ));
+    row()
+        .child(Picture::new("art", art).size(240.0, 160.0).caption("Loaded"))
+        .child(Picture::new("gone", "no-such-picture.png").size(160.0, 160.0).caption("Fallback"))
+        .into_any_element()
 }

@@ -1,3 +1,4 @@
+use glint::components::workbench::Autocomplete;
 use glint::{
     components::pickers::*,
     prelude::*,
@@ -18,6 +19,7 @@ pub fn demos() -> Vec<Demo> {
         demo("Mentions", "Type @ for names", mentions),
         demo("IconPicker", "Groups and search over every icon", icon_picker),
         demo("EmojiPicker", "Tabs with a gliding underline", emoji_picker),
+        demo("Autocomplete", "Suggestions while you type", autocomplete),
     ]
 }
 
@@ -263,5 +265,23 @@ fn emoji_picker(window: &mut Window, cx: &mut App) -> AnyElement {
             update(&chosen, cx, |s| *s = Some(v))
         }))
         .child(label("Choose a reaction", cx))
+        .into_any_element()
+}
+
+fn autocomplete(window: &mut Window, cx: &mut App) -> AnyElement {
+    let typed = keyed("typed", window, cx, SharedString::default);
+    let value = typed.read(cx).clone();
+    column()
+        .h(px(260.0))
+        .child(
+            Autocomplete::new("fruit")
+                .placeholder("Type a fruit")
+                .options(["Apple", "Apricot", "Banana", "Blackberry", "Cherry", "Grape", "Mango", "Orange", "Peach", "Pear", "Pineapple"])
+                .on_change(move |v, _, cx| {
+                    let v = v.clone();
+                    update(&typed, cx, |s| *s = v)
+                }),
+        )
+        .child(label(format!("Value: {value}"), cx))
         .into_any_element()
 }
