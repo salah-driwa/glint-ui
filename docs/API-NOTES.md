@@ -1,6 +1,6 @@
 # Writing Glint code (read before adding components)
 
-Nothing has been compiled yet. **Do not run cargo build, check, test or run.** `rustfmt <your files>` is allowed.
+Build and test commands and the known traps are in `../AGENTS.md`.
 Verify every GPUI call in the registry source before using it:
 `~/.cargo/registry/src/*/gpui-0.3.0/src` (and `examples/`), `gpui-component-1.0.0`, `gpui-base-1.0.0`.
 BoardLocal compiles against these exact versions; copy its patterns.
@@ -107,17 +107,9 @@ Every component in your catalog section gets a demo.
 `crate::components::button::{Button, ButtonVariant, Size}`:
 `Button::new(id).label("Save").icon("check").variant(ButtonVariant::Outline).tone(Tone::Danger).size(Size::Sm)
 .pill().loading(b).disabled(b).on_click(|event, window, cx| ..)`. Icon only when there is no label.
-Use `Size` for your own sized components. Do not edit button.rs, or any core file: report what you need.
-
-## Ownership
-
-Write only your category files in `crates/glint/src/components/` (or `src/fx/`) and your gallery pages.
-Do not depend on another category's components (only `button`), since they are being written at the same time.
+Use `Size` for your own sized components.
 
 ## Motion and scrolling (added after the first build: use these)
-
-The library now compiles. Check with `CARGO_TARGET_DIR='D:\glint-build' cargo check -p glint --message-format short`
-(and `-p gallery`). Others edit other files at the same time: fix only errors in your own files.
 
 - `crate::reveal`: `Motion { entrance, easing, duration_ms, delay_ms, stagger_ms }`, `Entrance`, `Easing`,
   `Appear::new(id).motion(m).index(i, n).child(el)`, `defaults(cx)`, `on_view(&id, window, cx) -> OnView`.
