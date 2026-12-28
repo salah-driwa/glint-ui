@@ -19,8 +19,6 @@ gpui_platform = "=0.3.0"
 gpui-kit = "=1.0.0"
 ```
 
-The repository is private. The machine needs GitHub access (`gh auth login`), and cargo should use
-git's sign-in: add `.cargo/config.toml` with `[net]` and `git-fetch-with-cli = true`.
 Keep these exact versions: GPUI changes its API between releases.
 
 The first build compiles GPUI and takes several minutes. Ask the user before building if they have not

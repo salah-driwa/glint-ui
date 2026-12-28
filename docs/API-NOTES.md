@@ -2,8 +2,8 @@
 
 Nothing has been compiled yet. **Do not run cargo build, check, test or run.** `rustfmt <your files>` is allowed.
 Verify every GPUI call in the registry source before using it:
-`C:/Users/SKYMIL/.cargo/registry/src/*/gpui-0.3.0/src` (and `examples/`), `gpui-component-1.0.0`, `gpui-base-1.0.0`.
-BoardLocal (`C:/Users/SKYMIL/Desktop/boardlocal/app/src`) compiles against these exact versions; copy its patterns.
+`~/.cargo/registry/src/*/gpui-0.3.0/src` (and `examples/`), `gpui-component-1.0.0`, `gpui-base-1.0.0`.
+BoardLocal compiles against these exact versions; copy its patterns.
 
 ## Start of a component file
 
