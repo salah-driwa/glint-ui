@@ -25,6 +25,11 @@ pub fn demos() -> Vec<Demo> {
         demo("CardStack", "Click to deal the top card", stack),
         demo("ExpandableCard", "Opens to show the details", expandable),
         demo("Carousel", "Arrows, dots, drag and autoplay", carousel),
+        demo(
+            "Carousel, several",
+            "Three at once; your state, or focus it and use the arrows",
+            carousel_many,
+        ),
         demo("CompareSlider", "Drag the divider between two views", compare),
         demo("Confetti", "A burst of paper", confetti),
         demo("Particles", "Linked dots that avoid the pointer", particles),
@@ -466,4 +471,29 @@ fn lens(_window: &mut Window, _cx: &mut App) -> AnyElement {
         .into_any_element()
     })
     .into_any_element()
+}
+
+fn carousel_many(window: &mut Window, cx: &mut App) -> AnyElement {
+    let at = keyed("at", window, cx, || 0usize);
+    let now = *at.read(cx);
+    column()
+        .w(px(480.0))
+        .child(
+            Carousel::new("mfx-many", 8, |ix, _, cx| {
+                div()
+                    .size_full()
+                    .p_1()
+                    .child(tile(format!("{}", ix + 1), cx).size_full())
+                    .into_any_element()
+            })
+            .height(110.0)
+            .per_view(3)
+            .index(now)
+            .on_change(move |to, _, cx| {
+                let to = *to;
+                update(&at, cx, |s| *s = to);
+            }),
+        )
+        .child(label(format!("First shown: {}", now + 1), cx))
+        .into_any_element()
 }

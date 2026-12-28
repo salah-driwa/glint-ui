@@ -42,6 +42,12 @@ pub fn demos() -> Vec<Demo> {
         demo("Attachment", "Files with upload, failure and remove", attachments),
         demo("Marker", "Quiet rows between messages", markers),
         demo("Questionnaire", "One question at a time", questionnaire),
+        demo(
+            "Markdown",
+            "Rich answers, code with a copy button, streaming in",
+            markdown,
+        ),
+        demo("Chat reactions", "Your own avatar and reactions", reactions),
     ]
 }
 
@@ -427,5 +433,59 @@ fn questionnaire(window: &mut Window, cx: &mut App) -> AnyElement {
                 .on_finish(move |_, _, cx| update(&sent, cx, |s| *s = true)),
         )
         .when(finished, |d| d.child(label("Answers sent", cx)))
+        .into_any_element()
+}
+
+const ANSWER: &str = "### Springs\n\nGive the element a **spring** and move its `left` edge.\n\n\
+- It overshoots a little\n- It can be retargeted midway\n\n```rust\nel.with_spring(id, spring, |el, v| el.left(px(v)))\n```\n\n\
+| Spring | Feel |\n|---|---|\n| SNAPPY | quick |\n| GENTLE | soft |\n";
+
+fn markdown(window: &mut Window, cx: &mut App) -> AnyElement {
+    let shown = keyed("shown", window, cx, || ANSWER.len());
+    let at = *shown.read(cx);
+    if at < ANSWER.len() {
+        let shown = shown.clone();
+        window.on_next_frame(move |_, cx| {
+            update(&shown, cx, |s| *s = (*s + 3).min(ANSWER.len()))
+        });
+    }
+    column()
+        .w(px(440.0))
+        .child(
+            glint::components::text::Markdown::new("answer", &ANSWER[..at])
+                .streaming(at < ANSWER.len()),
+        )
+        .child(
+            Button::new("replay")
+                .label("Stream it again")
+                .size(Size::Sm)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, cx| update(&shown, cx, |s| *s = 0)),
+        )
+        .into_any_element()
+}
+
+fn reactions(window: &mut Window, cx: &mut App) -> AnyElement {
+    let mine = keyed("mine", window, cx, || [false, false]);
+    let chosen = *mine.read(cx);
+    ChatBubble::new("reacted", ChatRole::Assistant)
+        .avatar(
+            div()
+                .size(px(28.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().accent)
+                .text_color(cx.theme().accent_fg)
+                .child("G"),
+        )
+        .text("Done. The build passes.")
+        .reaction("\u{1F44D}", 2 + chosen[0] as usize, chosen[0])
+        .reaction("\u{1F389}", 1 + chosen[1] as usize, chosen[1])
+        .on_react(move |ix, _, cx| {
+            let ix = *ix;
+            update(&mine, cx, |m| m[ix] = !m[ix]);
+        })
         .into_any_element()
 }

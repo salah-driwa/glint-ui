@@ -1,0 +1,3 @@
+# `glint::components::history`
+
+## API

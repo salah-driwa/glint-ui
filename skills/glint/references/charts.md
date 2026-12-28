@@ -46,6 +46,8 @@ Columns per label: side by side, or `.stacked(true)`.
 pub fn new(id: impl Into<ElementId>) -> Self
 pub fn labels<T: Into<SharedString>>(mut self, labels: impl IntoIterator<Item = T>) -> Self
 pub fn series(mut self, series: Series) -> Self
+pub fn horizontal(mut self) -> Self
+pub fn color_by(mut self, f: impl Fn(usize, usize, f32) -> Option<Hsla> + 'static) -> Self
 ```
 
 ### StackedBar
@@ -62,6 +64,7 @@ Horizontal labelled bars, a ranking.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn format(mut self, f: impl Fn(f32) -> String + 'static) -> Self
 pub fn item(mut self, label: impl Into<SharedString>, value: f32) -> Self
 ```
 
@@ -72,6 +75,11 @@ Parts of a whole. Hovering a slice pops it out, dims the rest and names it.
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
 pub fn slice(mut self, label: impl Into<SharedString>, value: f32) -> Self
+pub fn colored_slice(mut self, label: impl Into<SharedString>, value: f32, color: Hsla) -> Self
+pub fn start_angle(mut self, degrees: f32) -> Self
+pub fn sweep(mut self, degrees: f32) -> Self
+pub fn format(mut self, f: impl Fn(f32) -> String + 'static) -> Self
+pub fn on_select(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self
 pub fn hole(mut self, hole: f32) -> Self
 pub fn center_label(mut self, label: impl Into<SharedString>) -> Self
 ```
@@ -165,6 +173,20 @@ Nested share shown as tiles sized by value.
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
 pub fn item(mut self, label: impl Into<SharedString>, value: f32) -> Self
+```
+
+### SankeyDiagram
+
+Flows between named nodes, as wide as they are large. Hovering names a node or a flow.  Layout, drawing and hover are `gpui-component`'s `SankeyChart` (Apache-2.0), in the Glint palette.
+
+```rust
+pub fn new(id: impl Into<ElementId>) -> Self
+pub fn link(mut self, from: impl Into<SharedString>, to: impl Into<SharedString>, value: f32) -> Self
+pub fn colors(mut self, colors: impl IntoIterator<Item = Hsla>) -> Self
+pub fn height(mut self, height: f32) -> Self
+pub fn node_width(mut self, width: f32) -> Self
+pub fn node_padding(mut self, padding: f32) -> Self
+pub fn format(mut self, f: impl Fn(f32) -> String + 'static) -> Self
 ```
 
 ## Examples
@@ -273,6 +295,103 @@ fn bars_list(window: &mut Window, cx: &mut App) -> AnyElement {
         }
         div().w(px(460.0)).child(list).into_any_element()
     })
+}
+```
+
+### ChartAxes
+
+```rust
+fn axes(_window: &mut Window, _cx: &mut App) -> AnyElement {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    column()
+        .child(
+            LineChart::new("latency")
+                .labels(DAYS)
+                .series(Series::new("p95", [180.0, 220.0, 205.0, 340.0, 260.0, 190.0, 175.0]))
+                .format(|v| format!("{v:.0} ms"))
+                .axis_width(48.0)
+                .y_domain(0.0, 400.0)
+                .ticks(8)
+                .dashed_grid()
+                .reference_line(250.0, "Budget")
+                .tooltip_content(|day, _, cx| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new("clock").size(12.0).color(cx.theme().accent))
+                        .child(DAYS[day])
+                }),
+        )
+        .into_any_element()
+}
+```
+
+### HorizontalBars
+
+```rust
+fn sideways(_window: &mut Window, cx: &mut App) -> AnyElement {
+    let t = cx.theme().clone();
+    let (bad, good) = (t.danger, t.success);
+    BarChart::new("growth")
+        .horizontal()
+        .labels(["Europe", "North America", "Asia Pacific", "Latin America"])
+        .series(Series::new("Growth", [18.0, 11.0, 27.0, 4.0]))
+        .color_by(move |_, _, v| {
+            if v < 10.0 {
+                Some(bad)
+            } else if v > 20.0 {
+                Some(good)
+            } else {
+                None
+            }
+        })
+        .format(|v| format!("{v:.0}%"))
+        .reference_line(15.0, "Target")
+        .values(true)
+        .into_any_element()
+}
+```
+
+### SankeyDiagram
+
+```rust
+fn sankey(_window: &mut Window, _cx: &mut App) -> AnyElement {
+    SankeyDiagram::new("budget")
+        .link("Sales", "Revenue", 70.0)
+        .link("Services", "Revenue", 30.0)
+        .link("Revenue", "Costs", 60.0)
+        .link("Revenue", "Profit", 40.0)
+        .link("Costs", "Salaries", 40.0)
+        .link("Costs", "Hosting", 20.0)
+        .format(|v| format!("${v:.0}k"))
+        .into_any_element()
+}
+```
+
+### HalfDonut
+
+```rust
+fn half_donut(window: &mut Window, cx: &mut App) -> AnyElement {
+    let picked = keyed("half-picked", window, cx, || SharedString::from("Click a slice"));
+    let text = picked.read(cx).clone();
+    let set = picked.clone();
+    column()
+        .child(
+            DonutChart::new("storage")
+                .slice("Photos", 48.0)
+                .slice("Video", 30.0)
+                .colored_slice("Free", 22.0, cx.theme().border_strong)
+                .start_angle(-90.0)
+                .sweep(180.0)
+                .format(|v| format!("{v:.0} GB"))
+                .on_select(move |i, _, cx| {
+                    let text = format!("Slice {}", i + 1);
+                    update(&set, cx, |p| *p = text.into());
+                }),
+        )
+        .child(label(text, cx))
+        .into_any_element()
 }
 ```
 

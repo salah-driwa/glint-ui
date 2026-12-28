@@ -4,7 +4,7 @@
 //! (or `Textarea`) inside a frame Glint styles itself. Read it with `state.read(cx).value()`.
 
 use gpui::{App, ElementId, Entity, SharedString, Window};
-pub use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+pub use gpui_kit::component::input::{EditorState, Input, InputState, Textarea, TextareaState};
 
 pub fn text_state(
     id: impl Into<ElementId>,

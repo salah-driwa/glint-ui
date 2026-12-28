@@ -1,4 +1,5 @@
-use glint::components::workbench::{StatusBar, StatusItem, Toolbar};
+use glint::components::button::{Button, ButtonVariant, Size};
+use glint::components::workbench::{StatusBar, StatusItem, TitleBar, Toolbar};
 use glint::{
     components::{navigation::*, overlays::MenuItem},
     prelude::*,
@@ -23,7 +24,21 @@ pub fn demos() -> Vec<Demo> {
         demo("Burger", "Lines that turn into a cross", burger),
         demo("BackToTop", "Scroll the list, then ride back up", back_to_top),
         demo("Toolbar", "Icon tools with tooltips and toggles", toolbar),
+        demo("TitleBar", "The window's own title bar, with its buttons", title_bar),
         demo("StatusBar", "The strip at the bottom of a window", status_bar),
+        demo(
+            "Tabs that close",
+            "Scrolls, closes, disables; arrows move with the keyboard",
+            tabs_more,
+        ),
+        demo("Pagination, compact", "Small, and disabled", pagination_compact),
+        demo("Steps with icons", "Icons and a disabled stage", steps_icons),
+        demo(
+            "Sidebar, nested",
+            "Folding groups, suffix, disabled rows, footer",
+            sidebar_nested,
+        ),
+        demo("History", "Undo and redo for any value", history),
     ]
 }
 
@@ -341,5 +356,158 @@ fn status_bar(window: &mut Window, cx: &mut App) -> AnyElement {
         .right(StatusItem::new("Ln 12, Col 4"))
         .right(StatusItem::new("UTF-8"))
         .right(StatusItem::new("Ready").icon("check").tone(Tone::Success))
+        .into_any_element()
+}
+
+fn title_bar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let saved = keyed("saved", window, cx, || false);
+    let done = *saved.read(cx);
+    let t = cx.theme().clone();
+    div()
+        .w_full()
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .overflow_hidden()
+        .child(
+            TitleBar::new("title")
+                .icon("folder")
+                .title("Planner")
+                .subtitle(if done { "roadmap.md" } else { "roadmap.md (edited)" })
+                .action(
+                    Button::new("save")
+                        .icon("check")
+                        .variant(ButtonVariant::Ghost)
+                        .size(Size::Sm)
+                        .on_click(move |_, _, cx| update(&saved, cx, |s| *s = !*s)),
+                ),
+        )
+        .child(div().h(px(90.0)))
+        .into_any_element()
+}
+
+fn tabs_more(window: &mut Window, cx: &mut App) -> AnyElement {
+    let names = keyed("names", window, cx, || (1..9).collect::<Vec<usize>>());
+    let (at, set) = index("at", 0, window, cx);
+    let list = names.read(cx).clone();
+    let (add, close) = (names.clone(), names);
+    let mut tabs = Tabs::new("files")
+        .scrollable()
+        .selected(at)
+        .on_change(set)
+        .on_close(move |ix, _, cx| {
+            let ix = *ix;
+            update(&close, cx, |n| {
+                n.remove(ix);
+            });
+        })
+        .suffix(
+            Button::new("new-tab")
+                .icon("plus")
+                .variant(ButtonVariant::Ghost)
+                .size(Size::Sm)
+                .tooltip("New file")
+                .on_click(move |_, _, cx| {
+                    update(&add, cx, |n| n.push(n.last().map_or(1, |l| l + 1)))
+                }),
+        );
+    for (ix, n) in list.into_iter().enumerate() {
+        tabs = tabs.tab(Tab::new(format!("File {n}")).disabled(ix == 2));
+    }
+    div().w(px(460.0)).child(tabs).into_any_element()
+}
+
+fn pagination_compact(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 3, window, cx);
+    column()
+        .child(
+            Pagination::new("compact")
+                .compact()
+                .page(at.max(1))
+                .total(12)
+                .on_change(set),
+        )
+        .child(Pagination::new("off").disabled(true).page(2).total(5))
+        .into_any_element()
+}
+
+fn steps_icons(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 1, window, cx);
+    Steps::new("icons")
+        .item(Step::new("Cart").icon("inbox"))
+        .item(Step::new("Address").icon("house").description("Where to"))
+        .item(Step::new("Gift wrap").icon("sparkles").disabled(true))
+        .item(Step::new("Done").icon("check"))
+        .current(at)
+        .on_change(set)
+        .into_any_element()
+}
+
+fn sidebar_nested(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 2, window, cx);
+    let t = cx.theme().clone();
+    div()
+        .h(px(300.0))
+        .flex()
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .overflow_hidden()
+        .child(
+            Sidebar::new("nested")
+                .title("Docs")
+                .item(NavItem::new("house", "Home"))
+                .item(
+                    NavItem::new("folder", "Guides")
+                        .child(NavItem::new("image", "Theming"))
+                        .child(NavItem::new("sparkles", "Motion")),
+                )
+                .item(
+                    NavItem::new("inbox", "Updates").suffix(|_, cx| {
+                        div()
+                            .size(px(8.0))
+                            .rounded_full()
+                            .bg(cx.theme().accent)
+                            .into_any_element()
+                    }),
+                )
+                .item(NavItem::new("settings", "Admin").disabled(true))
+                .footer(label("Signed in as Sam", cx))
+                .selected(at)
+                .on_select(set),
+        )
+        .into_any_element()
+}
+
+fn history(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = keyed("history", window, cx, || {
+        glint::components::history::History::new(0i64)
+    });
+    let h = state.read(cx);
+    let (value, can_undo, can_redo) = (*h.get(), h.can_undo(), h.can_redo());
+    let button = |id: &'static str, text: &'static str, off: bool, step: i8| {
+        let state = state.clone();
+        Button::new(id)
+            .label(text)
+            .size(Size::Sm)
+            .variant(ButtonVariant::Secondary)
+            .disabled(off)
+            .on_click(move |_, _, cx| {
+                update(&state, cx, |h| match step {
+                    0 => h.push(*h.get() + 1),
+                    1 => {
+                        h.redo();
+                    }
+                    _ => {
+                        h.undo();
+                    }
+                })
+            })
+    };
+    row()
+        .child(button("undo", "Undo", !can_undo, -1))
+        .child(button("redo", "Redo", !can_redo, 1))
+        .child(button("bump", "Add one", false, 0))
+        .child(div().child(value.to_string()))
         .into_any_element()
 }

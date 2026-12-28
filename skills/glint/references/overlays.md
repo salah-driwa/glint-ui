@@ -16,6 +16,9 @@ A centred window over the page. Controlled: the caller owns `open`.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn close_on_escape(mut self, close: bool) -> Self
+pub fn close_on_backdrop(mut self, close: bool) -> Self
+pub fn dismissible(mut self, dismissible: bool) -> Self
 pub fn motion(mut self, motion: Motion) -> Self
 pub fn radius(mut self, radius: f32) -> Self
 pub fn close_button(mut self, show: bool) -> Self
@@ -27,12 +30,21 @@ pub fn footer(mut self, action: impl IntoElement) -> Self
 pub fn on_close(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self
 ```
 
+### DialogHost
+
+Draws the dialogs opened with [`open_dialog`]. Put one in the window.
+
+```rust
+pub fn new(id: impl Into<ElementId>) -> Self
+```
+
 ### AlertDialog
 
 A question that must be answered: outside clicks do not close it.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn single(mut self) -> Self
 pub fn open(mut self, open: bool) -> Self
 pub fn title(mut self, title: impl Into<SharedString>) -> Self
 pub fn description(mut self, text: impl Into<SharedString>) -> Self
@@ -55,6 +67,8 @@ A panel that slides in from an edge. `size` is its width or height.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn footer(mut self, action: impl IntoElement) -> Self
+pub fn overlay(mut self, overlay: bool) -> Self
 pub fn motion(mut self, motion: Motion) -> Self
 pub fn close_button(mut self, show: bool) -> Self
 pub fn open(mut self, open: bool) -> Self
@@ -83,6 +97,8 @@ A panel next to its trigger, opened by clicking it.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn open(mut self, open: bool) -> Self
+pub fn on_open_change(mut self, f: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self
 pub fn trigger(mut self, trigger: impl IntoElement) -> Self
 pub fn motion(mut self, motion: Motion) -> Self
 pub fn radius(mut self, radius: f32) -> Self
@@ -113,6 +129,7 @@ A short label that appears while the pointer rests on its child.
 
 ```rust
 pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self
+pub fn delay(mut self, open_ms: u64, close_ms: u64) -> Self
 pub fn shortcut(mut self, keys: impl Into<SharedString>) -> Self
 pub fn placement(mut self, placement: Placement) -> Self
 ```
@@ -123,6 +140,7 @@ A rich preview card on hover; it stays open while the pointer is over it.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn delay(mut self, open_ms: u64, close_ms: u64) -> Self
 pub fn trigger(mut self, trigger: impl IntoElement) -> Self
 pub fn placement(mut self, placement: Placement) -> Self
 pub fn width(mut self, width: f32) -> Self
@@ -143,6 +161,8 @@ pub fn disabled(mut self, disabled: bool) -> Self
 pub fn selected(mut self, selected: bool) -> Self
 pub fn submenu(mut self, items: Vec<MenuItem>) -> Self
 pub fn on_select(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self
+pub fn link(mut self, url: impl Into<SharedString>) -> Self
+pub fn content(mut self, f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self
 ```
 
 ### DropdownMenu
@@ -173,6 +193,8 @@ An entry of the command palette.
 
 ```rust
 pub fn new(label: impl Into<SharedString>) -> Self
+pub fn keywords<S: Into<SharedString>>(mut self, words: impl IntoIterator<Item = S>) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
 pub fn group(mut self, group: impl Into<SharedString>) -> Self
 pub fn icon(mut self, icon: impl Into<SharedString>) -> Self
 pub fn shortcut(mut self, keys: impl Into<SharedString>) -> Self
@@ -185,6 +207,11 @@ Search and run anything from the keyboard.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn inline(mut self) -> Self
+pub fn loading(mut self, loading: bool) -> Self
+pub fn filter(mut self, filter: bool) -> Self
+pub fn empty_text(mut self, text: impl Into<SharedString>) -> Self
+pub fn on_query( mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static, ) -> Self
 pub fn open(mut self, open: bool) -> Self
 pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self
 pub fn commands(mut self, commands: Vec<Command>) -> Self
@@ -197,6 +224,9 @@ A short message that leaves by itself. Show it with [`toast`].
 
 ```rust
 pub fn new(title: impl Into<SharedString>) -> Self
+pub fn id(mut self, id: impl Into<SharedString>) -> Self
+pub fn persistent(mut self) -> Self
+pub fn on_click(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self
 pub fn description(mut self, text: impl Into<SharedString>) -> Self
 pub fn tone(mut self, tone: Tone) -> Self
 pub fn icon(mut self, icon: impl Into<SharedString>) -> Self
@@ -222,6 +252,7 @@ Draws the queued toasts in a corner. Put one in the window.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn max(mut self, max: usize) -> Self
 pub fn motion(mut self, motion: Motion) -> Self
 pub fn width(mut self, width: f32) -> Self
 pub fn variant(mut self, variant: ToastVariant) -> Self
@@ -779,6 +810,146 @@ fn lightbox(window: &mut Window, cx: &mut App) -> AnyElement {
                 })
                 .on_close(set(&state, false)),
         )
+        .into_any_element()
+}
+```
+
+### Dialog from code
+
+```rust
+fn dialog_from_code(_: &mut Window, _: &mut App) -> AnyElement {
+    row()
+        .child(trigger("code-dialog", "Open from code").on_click(|_, _, cx| {
+            open_dialog("terms", cx, |dialog, _, _| {
+                dialog
+                    .title("Accept the terms")
+                    .description("Escape and clicks outside do nothing here.")
+                    .dismissible(false)
+                    .footer(
+                        Button::new("accept")
+                            .label("Accept")
+                            .on_click(|_, window, cx| close_dialog("terms", window, cx)),
+                    )
+            })
+        }))
+        .child(DialogHost::new("dialogs"))
+        .into_any_element()
+}
+```
+
+### AlertDialog, one button
+
+```rust
+fn alert_single(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (open, state) = flag("open", window, cx);
+    row()
+        .child(opener("open-notice", "Show a notice", &state))
+        .child(
+            AlertDialog::new("notice")
+                .single()
+                .open(open)
+                .title("Export finished")
+                .confirm_label("Got it")
+                .child(div().text_size(px(12.0)).child("3 files were written."))
+                .on_confirm(set(&state, false)),
+        )
+        .into_any_element()
+}
+```
+
+### Drawer footer
+
+```rust
+fn drawer_footer(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (open, state) = flag("open", window, cx);
+    let done = set(&state, false);
+    let (dim, dims) = toggle("dim", "Dim the page", false, window, cx);
+    row()
+        .child(opener("open-filters", "Filters", &state))
+        .child(dims)
+        .child(
+            Drawer::new("filters")
+                .open(open)
+                .overlay(dim)
+                .title("Filters")
+                .on_close(set(&state, false))
+                .child("The list behind stays usable when the page is not dimmed.")
+                .footer(
+                    Button::new("apply")
+                        .label("Apply")
+                        .on_click(move |_, window, cx| done(window, cx)),
+                ),
+        )
+        .into_any_element()
+}
+```
+
+### Popover, controlled
+
+```rust
+fn popover_controlled(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (open, state) = flag("open", window, cx);
+    row()
+        .child(
+            Popover::new("controlled")
+                .open(open)
+                .on_open_change(move |to, _, cx| {
+                    let to = *to;
+                    update(&state, cx, |s| *s = to);
+                })
+                .trigger(trigger("controlled-trigger", "Details"))
+                .content(|_, _, _| div().child("Opened by your state.").into_any_element()),
+        )
+        .child(label(if open { "open" } else { "closed" }, cx))
+        .into_any_element()
+}
+```
+
+### CommandPalette, inline
+
+```rust
+fn palette_inline(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (loading, loads) = toggle("searching", "Searching", false, window, cx);
+    column()
+        .w(px(360.0))
+        .child(loads)
+        .child(
+            CommandPalette::new("inline")
+                .inline()
+                .loading(loading)
+                .placeholder("Try \"dark\"...")
+                .commands(vec![
+                    Command::new("Toggle theme")
+                        .icon("sun")
+                        .keywords(["dark", "light"]),
+                    Command::new("New project").icon("plus"),
+                    Command::new("Publish").icon("sparkles").disabled(true),
+                    Command::new("Open settings").icon("settings"),
+                ]),
+        )
+        .into_any_element()
+}
+```
+
+### Toast ids
+
+```rust
+fn toast_ids(_: &mut Window, _: &mut App) -> AnyElement {
+    row()
+        .child(trigger("upload", "Start upload").on_click(|_, window, cx| {
+            let note = Toast::new("Uploading...").id("upload").persistent();
+            toast(note, window, cx)
+        }))
+        .child(trigger("uploaded", "Finish it").on_click(|_, window, cx| {
+            let note = Toast::new("Uploaded")
+                .id("upload")
+                .tone(Tone::Success)
+                .description("Click to dismiss")
+                .on_click(|_, _| {});
+            toast(note, window, cx)
+        }))
+        .child(trigger("clear", "Clear all").on_click(|_, window, cx| clear_toasts(window, cx)))
+        .child(ToastStack::new("id-toasts").max(3))
         .into_any_element()
 }
 ```

@@ -39,6 +39,15 @@ pub fn demos() -> Vec<Demo> {
         demo("ColorSwatches", "Dots with a spring ring", swatches),
         demo("Label", "Names a control; required or optional", labels),
         demo("CodeEditor", "Line numbers, indent guides and search", code_editor),
+        demo(
+            "Field options",
+            "Prefix and suffix, validation, number mask, readonly",
+            field_options,
+        ),
+        demo("Controlled values", "The app sets the text, number and code", controlled),
+        demo("Disabled and horizontal", "Greyed out controls, labels on the left", disabled),
+        demo("ColorPicker popover", "Opacity bar behind a swatch button", color_popover),
+        demo("CodeEditor options", "Readonly, no gutter, no wrap, change events", editor_options),
     ]
 }
 
@@ -370,5 +379,121 @@ fn code_editor(_: &mut Window, _: &mut App) -> AnyElement {
         .title("main.rs")
         .language("rust")
         .default_value("fn main() {\n    let parts = vec![\"wing\", \"rib\"];\n    for part in &parts {\n        println!(\"{part}\");\n    }\n}\n")
+        .into_any_element()
+}
+
+fn field_options(window: &mut Window, cx: &mut App) -> AnyElement {
+    let raw = keyed("opt-raw", window, cx, SharedString::default);
+    let now = raw.read(cx).clone();
+    let muted = cx.theme().fg_subtle;
+    narrow()
+        .child(
+            TextField::new("opt-site")
+                .label("Website")
+                .prefix(div().text_color(muted).child("https://"))
+                .suffix(div().text_color(muted).child(".com")),
+        )
+        .child(
+            TextField::new("opt-letters")
+                .label("Letters only")
+                .validate(|text, _| text.chars().all(char::is_alphabetic)),
+        )
+        .child(
+            TextField::new("opt-price")
+                .label("Price")
+                .number_mask(',', 2)
+                .default_value("1234567.5")
+                .on_unmasked_change(move |v, _, cx| update(&raw, cx, |s| *s = v.clone())),
+        )
+        .child(label(format!("Without separators: {now}"), cx))
+        .child(TextField::new("opt-key").label("Readonly").default_value("sk-1234").readonly(true))
+        .child(
+            NumberField::new("opt-big")
+                .label("Grouped number")
+                .separator(',')
+                .step(500.0)
+                .default_value(12_000.0),
+        )
+        .into_any_element()
+}
+
+fn controlled(window: &mut Window, cx: &mut App) -> AnyElement {
+    let preset = keyed("opt-preset", window, cx, || 0_usize);
+    let at = *preset.read(cx);
+    let (name, amount, code) = [("Ada", 1.0, "1234"), ("Grace", 7.0, "9876")][at];
+    narrow()
+        .child(TextField::new("opt-name").label("Name").value(name))
+        .child(TextareaField::new("opt-note").label("Note").value(format!("Hello, {name}.")))
+        .child(NumberField::new("opt-amount").label("Amount").value(amount))
+        .child(PinInput::new("opt-code").length(4).group(2).value(code))
+        .child(Button::new("opt-other").label("Load the other record").on_click(
+            move |_, _, cx| update(&preset, cx, |s| *s = 1 - *s),
+        ))
+        .into_any_element()
+}
+
+fn disabled(_: &mut Window, _: &mut App) -> AnyElement {
+    column()
+        .w(px(420.0))
+        .child(NumberField::new("opt-n").label("Number").disabled(true))
+        .child(PinInput::new("opt-p").length(4).default_value("12").disabled(true))
+        .child(InputGroup::new("opt-g").leading("https://").action("Go", |_, _, _| {}).disabled(true))
+        .child(
+            Form::new()
+                .horizontal(110.0)
+                .field(Field::new("host", "Host").required().child(TextField::new("opt-h")))
+                .field(
+                    Field::new("port", "Port")
+                        .hint("Usually 22")
+                        .child(TextField::new("opt-o").default_value("22")),
+                ),
+        )
+        .into_any_element()
+}
+
+fn color_popover(window: &mut Window, cx: &mut App) -> AnyElement {
+    let start = cx.theme().accent.opacity(0.7);
+    let color = keyed("opt-color", window, cx, move || start);
+    let value = *color.read(cx);
+    column()
+        .h(px(380.0))
+        .child(
+            ColorPicker::new("opt-pop")
+                .popover()
+                .alpha()
+                .value(value)
+                .on_change(move |c, _, cx| update(&color, cx, |s| *s = *c)),
+        )
+        .child(label(to_hex_alpha(value), cx))
+        .into_any_element()
+}
+
+fn editor_options(window: &mut Window, cx: &mut App) -> AnyElement {
+    let length = keyed("opt-length", window, cx, || None::<usize>);
+    let typed = *length.read(cx);
+    column()
+        .child(
+            CodeEditor::new("opt-readonly")
+                .title("readonly, no line numbers")
+                .language("rust")
+                .default_value("let answer = 42; // select and copy, but no edits\n")
+                .readonly(true)
+                .line_numbers(false)
+                .height(70.0),
+        )
+        .child(
+            CodeEditor::new("opt-watched")
+                .title("on_change, no soft wrap")
+                .soft_wrap(false)
+                .height(90.0)
+                .on_change(move |v, _, cx| {
+                    let n = v.len();
+                    update(&length, cx, |s| *s = Some(n))
+                }),
+        )
+        .child(label(
+            typed.map_or("Type above".into(), |n| format!("{n} bytes")),
+            cx,
+        ))
         .into_any_element()
 }

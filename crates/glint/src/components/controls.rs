@@ -2,7 +2,9 @@
 
 use std::{rc::Rc, time::Duration};
 
-use gpui::{AnimationExt as _, Empty, PathBuilder, Render, SpringConfig, prelude::*, quad};
+use gpui::{
+    AnimationExt as _, Empty, KeyDownEvent, PathBuilder, Render, SpringConfig, Stateful, prelude::*, quad,
+};
 
 use crate::components::button::Size;
 use crate::overlay::{probe, trigger_bounds};
@@ -16,6 +18,46 @@ struct Grab(ElementId);
 impl Render for Grab {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Empty
+    }
+}
+
+/// Make a control a tab stop with a ring that shows when the keyboard moved there.
+/// Enter and space then work like a click.
+pub(crate) fn tabbable<E: InteractiveElement>(element: E, t: &Theme) -> E {
+    let ring = t.focus_ring();
+    element
+        .tab_index(0)
+        .focus_visible(move |s| s.shadow(ring.into_iter().collect()))
+}
+
+/// A label with an optional line of small text under it.
+fn caption_of(
+    t: &Theme,
+    label: Option<SharedString>,
+    description: Option<SharedString>,
+) -> Option<gpui::Div> {
+    (label.is_some() || description.is_some()).then(|| {
+        div()
+            .flex()
+            .flex_col()
+            .when_some(label, |d, label| d.child(label))
+            .when_some(description, |d, text| {
+                d.child(div().text_size(px(11.0)).text_color(t.fg_muted).child(text))
+            })
+    })
+}
+
+/// The mark and its text in either order, as one row.
+fn marked(
+    row: Stateful<gpui::Div>,
+    mark: impl IntoElement,
+    text: Option<gpui::Div>,
+    left: bool,
+) -> Stateful<gpui::Div> {
+    if left {
+        row.children(text).child(mark)
+    } else {
+        row.child(mark).children(text)
     }
 }
 
@@ -47,6 +89,8 @@ pub struct Switch {
     size: Size,
     tone: Tone,
     disabled: bool,
+    description: Option<SharedString>,
+    label_left: bool,
     on_change: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
 }
 
@@ -59,6 +103,8 @@ impl Switch {
             size: Size::Md,
             tone: Tone::Accent,
             disabled: false,
+            description: None,
+            label_left: false,
             on_change: None,
         }
     }
@@ -70,6 +116,18 @@ impl Switch {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// Small text under the label.
+    pub fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = Some(text.into());
+        self
+    }
+
+    /// The label comes before the switch.
+    pub fn label_left(mut self) -> Self {
+        self.label_left = true;
         self
     }
 
@@ -138,16 +196,17 @@ impl RenderOnce for Switch {
                         )
                 },
             );
-        div()
+        let row = div()
             .id(self.id.clone())
             .flex()
             .flex_none()
             .items_center()
             .gap(px(10.0))
+            .rounded(px(6.0))
             .when(self.disabled, |d| d.opacity(0.45))
-            .when(!self.disabled, |d| d.cursor_pointer())
-            .child(track)
-            .when_some(self.label, |d, label| d.child(label))
+            .when(!self.disabled, |d| tabbable(d, &t).cursor_pointer());
+        let text = caption_of(&t, self.label, self.description);
+        marked(row, track, text, self.label_left)
             .when_some(self.on_change.filter(|_| !self.disabled), |d, f| {
                 d.on_click(move |_, window, cx| f(&!checked, window, cx))
             })
@@ -328,6 +387,7 @@ pub struct Checkbox {
     label: Option<SharedString>,
     description: Option<SharedString>,
     disabled: bool,
+    label_left: bool,
     on_change: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
 }
 
@@ -340,12 +400,19 @@ impl Checkbox {
             label: None,
             description: None,
             disabled: false,
+            label_left: false,
             on_change: None,
         }
     }
 
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
+        self
+    }
+
+    /// The label comes before the box.
+    pub fn label_left(mut self) -> Self {
+        self.label_left = true;
         self
     }
 
@@ -382,30 +449,39 @@ impl RenderOnce for Checkbox {
         // A mixed box becomes checked on click.
         let next = self.indeterminate || !self.checked;
         let mark = check_box(&self.id, self.checked, self.indeterminate, &t);
-        let has_text = self.label.is_some() || self.description.is_some();
-        div()
+        let row = div()
             .id(self.id.clone())
             .flex()
             .flex_none()
             .items_start()
             .gap(px(9.0))
+            .rounded(px(6.0))
             .when(self.disabled, |d| d.opacity(0.45))
-            .when(!self.disabled, |d| d.cursor_pointer().active(|s| s.opacity(0.75)))
-            .child(mark)
-            .when(has_text, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .when_some(self.label, |d, label| d.child(label))
-                        .when_some(self.description, |d, text| {
-                            d.child(div().text_size(px(11.0)).text_color(t.fg_muted).child(text))
-                        }),
-                )
-            })
+            .when(!self.disabled, |d| {
+                tabbable(d, &t).cursor_pointer().active(|s| s.opacity(0.75))
+            });
+        let text = caption_of(&t, self.label, self.description);
+        marked(row, mark, text, self.label_left)
             .when_some(self.on_change.filter(|_| !self.disabled), |d, f| {
                 d.on_click(move |_, window, cx| f(&next, window, cx))
             })
+    }
+}
+
+/// One line of a checkbox or radio group.
+struct Choice {
+    label: SharedString,
+    description: Option<SharedString>,
+    disabled: bool,
+}
+
+impl Choice {
+    fn new(label: impl Into<SharedString>) -> Self {
+        Choice {
+            label: label.into(),
+            description: None,
+            disabled: false,
+        }
     }
 }
 
@@ -413,7 +489,9 @@ impl RenderOnce for Checkbox {
 #[derive(IntoElement)]
 pub struct CheckboxGroup {
     id: ElementId,
-    options: Vec<SharedString>,
+    options: Vec<Choice>,
+    disabled: bool,
+    label_left: bool,
     selected: Vec<usize>,
     select_all: Option<SharedString>,
     on_change: Option<Rc<dyn Fn(&Vec<usize>, &mut Window, &mut App)>>,
@@ -423,6 +501,8 @@ impl CheckboxGroup {
     pub fn new(id: impl Into<ElementId>) -> Self {
         CheckboxGroup {
             id: id.into(),
+            disabled: false,
+            label_left: false,
             options: Vec::new(),
             selected: Vec::new(),
             select_all: None,
@@ -431,7 +511,39 @@ impl CheckboxGroup {
     }
 
     pub fn option(mut self, label: impl Into<SharedString>) -> Self {
-        self.options.push(label.into());
+        self.options.push(Choice::new(label));
+        self
+    }
+
+    /// An option with a line of small text under it.
+    pub fn option_with(
+        mut self,
+        label: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+    ) -> Self {
+        let mut choice = Choice::new(label);
+        choice.description = Some(description.into());
+        self.options.push(choice);
+        self
+    }
+
+    /// An option that cannot be changed; "select all" leaves it as it is.
+    pub fn disabled_option(mut self, label: impl Into<SharedString>) -> Self {
+        let mut choice = Choice::new(label);
+        choice.disabled = true;
+        self.options.push(choice);
+        self
+    }
+
+    /// Greys out the whole group.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Labels come before the boxes.
+    pub fn label_left(mut self) -> Self {
+        self.label_left = true;
         self
     }
 
@@ -453,30 +565,47 @@ impl CheckboxGroup {
 
 impl RenderOnce for CheckboxGroup {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let count = self.options.len();
-        let picked = self.selected.len();
+        let free: Vec<usize> = (0..self.options.len())
+            .filter(|i| !self.options[*i].disabled)
+            .collect();
+        let picked = free.iter().filter(|i| self.selected.contains(i)).count();
+        let count = free.len();
         let nested = self.select_all.is_some();
+        let (disabled, left) = (self.disabled, self.label_left);
         let mut list = div().flex().flex_col().gap(px(10.0));
         if let Some(label) = self.select_all {
             let change = self.on_change.clone();
-            list = list.child(
-                Checkbox::new(sub_id(&self.id, "all"))
-                    .label(label)
-                    .checked(picked == count && count > 0)
-                    .indeterminate(picked > 0 && picked < count)
-                    .on_change(move |on, window, cx| {
-                        let next: Vec<usize> = if *on { (0..count).collect() } else { Vec::new() };
-                        if let Some(f) = &change {
-                            f(&next, window, cx);
-                        }
-                    }),
-            );
+            // What is locked stays as the app set it.
+            let locked: Vec<usize> = self
+                .selected
+                .iter()
+                .copied()
+                .filter(|i| !free.contains(i))
+                .collect();
+            let mut all = Checkbox::new(sub_id(&self.id, "all"))
+                .label(label)
+                .disabled(disabled)
+                .checked(picked == count && count > 0)
+                .indeterminate(picked > 0 && picked < count)
+                .on_change(move |on, window, cx| {
+                    let mut next = locked.clone();
+                    if *on {
+                        next.extend(&free);
+                        next.sort_unstable();
+                    }
+                    if let Some(f) = &change {
+                        f(&next, window, cx);
+                    }
+                });
+            all.label_left = left;
+            list = list.child(all);
         }
         for (ix, option) in self.options.into_iter().enumerate() {
             let change = self.on_change.clone();
             let selected = self.selected.clone();
-            let item = Checkbox::new(sub_id(&self.id, ix))
-                .label(option)
+            let mut item = Checkbox::new(sub_id(&self.id, ix))
+                .label(option.label)
+                .disabled(disabled || option.disabled)
                 .checked(self.selected.contains(&ix))
                 .on_change(move |on, window, cx| {
                     let mut next = selected.clone();
@@ -489,6 +618,8 @@ impl RenderOnce for CheckboxGroup {
                         f(&next, window, cx);
                     }
                 });
+            item.description = option.description;
+            item.label_left = left;
             list = list.child(div().when(nested, |d| d.pl(px(26.0))).child(item));
         }
         list
@@ -524,9 +655,11 @@ fn radio_mark(id: &ElementId, on: bool, t: &Theme) -> impl IntoElement + use<> {
 #[derive(IntoElement)]
 pub struct RadioGroup {
     id: ElementId,
-    options: Vec<SharedString>,
+    options: Vec<Choice>,
     selected: Option<usize>,
     horizontal: bool,
+    disabled: bool,
+    label_left: bool,
     on_change: Option<Rc<dyn Fn(&usize, &mut Window, &mut App)>>,
 }
 
@@ -537,12 +670,46 @@ impl RadioGroup {
             options: Vec::new(),
             selected: None,
             horizontal: false,
+            disabled: false,
+            label_left: false,
             on_change: None,
         }
     }
 
     pub fn option(mut self, label: impl Into<SharedString>) -> Self {
-        self.options.push(label.into());
+        self.options.push(Choice::new(label));
+        self
+    }
+
+    /// An option with a line of small text under it.
+    pub fn option_with(
+        mut self,
+        label: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+    ) -> Self {
+        let mut choice = Choice::new(label);
+        choice.description = Some(description.into());
+        self.options.push(choice);
+        self
+    }
+
+    /// An option that cannot be picked.
+    pub fn disabled_option(mut self, label: impl Into<SharedString>) -> Self {
+        let mut choice = Choice::new(label);
+        choice.disabled = true;
+        self.options.push(choice);
+        self
+    }
+
+    /// Greys out the whole group.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Labels come before the dots.
+    pub fn label_left(mut self) -> Self {
+        self.label_left = true;
         self
     }
 
@@ -563,7 +730,7 @@ impl RadioGroup {
 }
 
 impl RenderOnce for RadioGroup {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let mut list = div().flex().gap(px(10.0));
         list = if self.horizontal {
@@ -571,22 +738,74 @@ impl RenderOnce for RadioGroup {
         } else {
             list.flex_col()
         };
+        let free: Rc<Vec<bool>> = Rc::new(
+            self.options
+                .iter()
+                .map(|o| !self.disabled && !o.disabled)
+                .collect(),
+        );
+        // Tab enters the group at the chosen dot; arrows move from there.
+        let stop = self
+            .selected
+            .filter(|&i| free.get(i) == Some(&true))
+            .or_else(|| free.iter().position(|f| *f));
+        let handles: Rc<Vec<FocusHandle>> = Rc::new(
+            (0..self.options.len())
+                .map(|ix| {
+                    window
+                        .use_keyed_state(sub_id(&self.id, format!("focus-{ix}")), cx, |_, cx| {
+                            cx.focus_handle()
+                        })
+                        .read(cx)
+                        .clone()
+                        .tab_index(0)
+                        .tab_stop(stop == Some(ix))
+                })
+                .collect(),
+        );
         for (ix, option) in self.options.into_iter().enumerate() {
             let id = sub_id(&self.id, ix);
             let mark = radio_mark(&id, self.selected == Some(ix), &t);
             let change = self.on_change.clone();
-            list = list.child(
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .cursor_pointer()
-                    .active(|s| s.opacity(0.75))
-                    .child(mark)
-                    .child(option)
-                    .when_some(change, |d, f| d.on_click(move |_, window, cx| f(&ix, window, cx))),
+            let enabled = free[ix];
+            let ring = t.focus_ring();
+            let text = caption_of(&t, Some(option.label), option.description);
+            let row = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .rounded(px(6.0))
+                .when(!enabled, |d| d.opacity(0.45))
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .active(|s| s.opacity(0.75))
+                        .track_focus(&handles[ix])
+                        .focus_visible(move |s| s.shadow(ring.into_iter().collect()))
+                });
+            let row = marked(row, mark, text, self.label_left).when_some(
+                change.filter(|_| enabled),
+                |d, f| {
+                    let (free, handles, key) = (free.clone(), handles.clone(), f.clone());
+                    d.on_click(move |_, window, cx| f(&ix, window, cx))
+                        .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                            let step = match e.keystroke.key.as_str() {
+                                "down" | "right" => 1,
+                                "up" | "left" => free.len() - 1,
+                                _ => return,
+                            };
+                            cx.stop_propagation();
+                            let next = (1..=free.len())
+                                .map(|n| (ix + n * step) % free.len())
+                                .find(|&i| free[i]);
+                            if let Some(next) = next.filter(|&i| i != ix) {
+                                window.focus(&handles[next], cx);
+                                key(&next, window, cx);
+                            }
+                        })
+                },
             );
+            list = list.child(row);
         }
         list
     }
@@ -891,13 +1110,29 @@ const THUMB: f32 = 18.0;
 
 /// A round handle centred on `at` (0 to 1), which grows while active.
 fn thumb(id: ElementId, at: f32, active: bool, ring: Hsla, t: &Theme) -> impl IntoElement + use<> {
+    handle(id, at, active, ring, t, false)
+}
+
+/// [`thumb`] for a track that runs across or up.
+fn handle(
+    id: ElementId,
+    at: f32,
+    active: bool,
+    ring: Hsla,
+    t: &Theme,
+    vertical: bool,
+) -> impl IntoElement + use<> {
     let fill = t.accent_fg;
     let shadow = t.shadow_md();
     div()
         .absolute()
-        .top_0()
-        .left(relative(at))
-        .ml(px(-12.0))
+        .map(|d| {
+            if vertical {
+                d.left_0().top(relative(1.0 - at)).mt(px(-12.0))
+            } else {
+                d.top_0().left(relative(at)).ml(px(-12.0))
+            }
+        })
         .size(px(24.0))
         .flex()
         .items_center()
@@ -948,7 +1183,10 @@ pub struct Slider {
     width: f32,
     tone: Tone,
     disabled: bool,
+    vertical: bool,
+    log: bool,
     on_change: Option<Rc<dyn Fn(&f32, &mut Window, &mut App)>>,
+    on_release: Option<Rc<dyn Fn(&f32, &mut Window, &mut App)>>,
 }
 
 impl Slider {
@@ -962,8 +1200,30 @@ impl Slider {
             width: 240.0,
             tone: Tone::Accent,
             disabled: false,
+            vertical: false,
+            log: false,
             on_change: None,
+            on_release: None,
         }
+    }
+
+    /// Runs up and down, the top being the maximum; [`Self::width`] is then its height.
+    pub fn vertical(mut self) -> Self {
+        self.vertical = true;
+        self
+    }
+
+    /// Equal distances multiply the value, for ranges such as 20 to 20000.
+    /// The minimum must be above zero.
+    pub fn logarithmic(mut self) -> Self {
+        self.log = true;
+        self
+    }
+
+    /// The pointer let go, or a key moved the value: the moment to apply it.
+    pub fn on_release(mut self, f: impl Fn(&f32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_release = Some(Rc::new(f));
+        self
     }
 
     pub fn value(mut self, value: f32) -> Self {
@@ -1004,16 +1264,72 @@ impl Slider {
     }
 }
 
+/// Maps values to places on a slider's track and back.
+#[derive(Clone, Copy)]
+struct Scale {
+    min: f32,
+    max: f32,
+    step: f32,
+    log: bool,
+}
+
+impl Scale {
+    fn at(self, value: f32) -> f32 {
+        if self.log && self.min > 0.0 && self.max > self.min {
+            ((value / self.min).ln() / (self.max / self.min).ln()).clamp(0.0, 1.0)
+        } else {
+            fraction(value, self.min, self.max)
+        }
+    }
+
+    fn value(self, at: f32) -> f32 {
+        if self.log && self.min > 0.0 && self.max > self.min {
+            let raw = self.min * (self.max / self.min).powf(at.clamp(0.0, 1.0));
+            snap(fraction(raw, self.min, self.max), self.min, self.max, self.step)
+        } else {
+            snap(at, self.min, self.max, self.step)
+        }
+    }
+
+    /// The value a key moves to from `value`, if it is a slider key.
+    fn key(self, value: f32, key: &str) -> Option<f32> {
+        let by = match key {
+            "right" | "up" => 1.0,
+            "left" | "down" => -1.0,
+            "pageup" => 10.0,
+            "pagedown" => -10.0,
+            "home" => return Some(self.min),
+            "end" => return Some(self.max),
+            _ => return None,
+        };
+        if self.log || self.step <= 0.0 {
+            let next = self.value(self.at(value) + by * 0.01);
+            // A step wider than a hundredth of the track still has to move.
+            if next != value || self.step <= 0.0 {
+                return Some(next);
+            }
+        }
+        Some((value + by * self.step).clamp(self.min, self.max))
+    }
+}
+
 impl RenderOnce for Slider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
-        let dragging = keyed(sub_id(&self.id, "drag"), window, cx, || false);
+        // The value last sent while the pointer is held, for `on_release`.
+        let dragging = keyed(sub_id(&self.id, "drag"), window, cx, || None::<f32>);
         let (hovered, over) = hover_state(&self.id, window, cx);
         let track = trigger_bounds(sub_id(&self.id, "track"), window, cx);
         let bounds = track.read(cx).0;
-        let active = !self.disabled && (over || *dragging.read(cx));
-        let (min, max, step) = (self.min, self.max, self.step);
-        let value = self.value.clamp(min, max.max(min));
+        let active = !self.disabled && (over || dragging.read(cx).is_some());
+        let vertical = self.vertical;
+        let scale = Scale {
+            min: self.min,
+            max: self.max,
+            step: self.step,
+            log: self.log,
+        };
+        let value = self.value.clamp(scale.min, scale.max.max(scale.min));
         let (fill, _) = solid(&t, self.tone);
         let rail = t.surface_raised;
         let theme = t.clone();
@@ -1021,44 +1337,117 @@ impl RenderOnce for Slider {
 
         let body = div().absolute().top_0().left_0().size_full().with_spring(
             sub_id(&self.id, "at"),
-            motion::spring(motion::SNAPPY, fraction(value, min, max)),
+            motion::spring(motion::SNAPPY, scale.at(value)),
             move |el, v| {
                 let v = v.clamp(0.0, 1.0);
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(9.0))
-                        .left_0()
-                        .w_full()
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(rail)
-                        .child(div().h_full().w(relative(v)).rounded_full().bg(fill)),
-                )
-                .child(thumb(thumb_id, v, active, fill, &theme))
-                .when(active, |d| d.child(bubble(v, value, &theme)))
+                let groove = div().absolute().rounded_full().bg(rail);
+                let filled = div().absolute().rounded_full().bg(fill);
+                let (groove, filled) = if vertical {
+                    (
+                        groove.left(px(9.0)).top_0().h_full().w(px(6.0)),
+                        filled.left_0().bottom_0().w_full().h(relative(v)),
+                    )
+                } else {
+                    (
+                        groove.top(px(9.0)).left_0().w_full().h(px(6.0)),
+                        filled.left_0().top_0().h_full().w(relative(v)),
+                    )
+                };
+                el.child(groove.child(filled))
+                    .child(handle(thumb_id, v, active, fill, &theme, vertical))
+                    .when(active, |d| {
+                        d.child(if vertical {
+                            div()
+                                .absolute()
+                                .left(px(28.0))
+                                .top(relative(1.0 - v))
+                                .mt(px(-9.0))
+                                .px(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(theme.fg)
+                                .text_color(theme.bg)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .whitespace_nowrap()
+                                .child(format_value(value))
+                        } else {
+                            bubble(v, value, &theme)
+                        })
+                    })
             },
         );
 
-        let change = self.on_change.filter(|_| !self.disabled);
+        let enabled = !self.disabled;
+        let on_change = self.on_change.filter(|_| enabled);
+        let on_release = self.on_release.filter(|_| enabled);
+        let change: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)> = {
+            let (dragging, on_change) = (dragging.clone(), on_change.clone());
+            Rc::new(move |at: Point<Pixels>, window: &mut Window, cx: &mut App| {
+                let f = if vertical {
+                    let height = f32::from(bounds.size.height).max(1.0);
+                    1.0 - (f32::from(at.y - bounds.origin.y) / height).clamp(0.0, 1.0)
+                } else {
+                    pointer_fraction(at.x, bounds)
+                };
+                let next = scale.value(f);
+                update(&dragging, cx, |d| *d = Some(next));
+                if let Some(f) = &on_change {
+                    f(&next, window, cx);
+                }
+            })
+        };
+        let release: Rc<dyn Fn(&mut Window, &mut App)> = {
+            let (dragging, on_release) = (dragging.clone(), on_release.clone());
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let Some(last) = *dragging.read(cx) else {
+                    return;
+                };
+                update(&dragging, cx, |d| *d = None);
+                if let Some(f) = &on_release {
+                    f(&last, window, cx);
+                }
+            })
+        };
         let marker = Grab(self.id.clone());
         let id = self.id.clone();
         let down = change.clone();
-        let press = dragging.clone();
-        let up = dragging.clone();
-        let up_out = dragging.clone();
+        let (up, up_out) = (release.clone(), release);
         div()
             .id(self.id.clone())
             .flex_none()
-            .w(px(self.width))
-            .px(px(12.0))
+            .rounded(px(8.0))
+            .map(|d| {
+                if vertical {
+                    d.w(px(24.0)).py(px(12.0))
+                } else {
+                    d.w(px(self.width)).px(px(12.0))
+                }
+            })
             .when(self.disabled, |d| d.opacity(0.45))
-            .when(!self.disabled, |d| d.cursor_pointer())
+            .when(enabled, |d| {
+                tabbable(d, &t).cursor_pointer().on_key_down(move |e: &KeyDownEvent, window, cx| {
+                    let Some(next) = scale.key(value, e.keystroke.key.as_str()) else {
+                        return;
+                    };
+                    cx.stop_propagation();
+                    if next == value {
+                        return;
+                    }
+                    for f in [&on_change, &on_release].into_iter().flatten() {
+                        f(&next, window, cx);
+                    }
+                })
+            })
             .child(
                 div()
                     .relative()
-                    .w_full()
-                    .h(px(24.0))
+                    .map(|d| {
+                        if vertical {
+                            d.w(px(24.0)).h(px((self.width - 24.0).max(24.0)))
+                        } else {
+                            d.w_full().h(px(24.0))
+                        }
+                    })
                     .child(probe(&track))
                     .child(body),
             )
@@ -1066,25 +1455,17 @@ impl RenderOnce for Slider {
                 let v = *v;
                 update(&hovered, cx, |h| *h = v);
             })
-            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                if let Some(f) = &down {
-                    update(&press, cx, |d| *d = true);
-                    let f_at = pointer_fraction(event.position.x, bounds);
-                    f(&snap(f_at, min, max, step), window, cx);
-                }
+            .when(enabled, |d| {
+                d.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    down(event.position, window, cx)
+                })
             })
-            .on_mouse_up(MouseButton::Left, move |_, _, cx| update(&up, cx, |d| *d = false))
-            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                update(&up_out, cx, |d| *d = false)
-            })
+            .on_mouse_up(MouseButton::Left, move |_, window, cx| up(window, cx))
+            .on_mouse_up_out(MouseButton::Left, move |_, window, cx| up_out(window, cx))
             .on_drag(marker, |m, _, _, cx| cx.new(|_| m.clone()))
             .on_drag_move::<Grab>(move |e, window, cx| {
-                if e.drag(cx).0 != id {
-                    return;
-                }
-                if let Some(f) = &change {
-                    let at = pointer_fraction(e.event.position.x, bounds);
-                    f(&snap(at, min, max, step), window, cx);
+                if enabled && e.drag(cx).0 == id {
+                    change(e.event.position, window, cx);
                 }
             })
     }
@@ -1611,6 +1992,7 @@ pub struct Rating {
     value: f32,
     max: usize,
     size: f32,
+    disabled: bool,
     on_change: Option<Rc<dyn Fn(&f32, &mut Window, &mut App)>>,
 }
 
@@ -1621,6 +2003,7 @@ impl Rating {
             value: 0.0,
             max: 5,
             size: 22.0,
+            disabled: false,
             on_change: None,
         }
     }
@@ -1641,6 +2024,12 @@ impl Rating {
         self
     }
 
+    /// Greyed out and not clickable.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
     /// Without this the stars are read only.
     pub fn on_change(mut self, f: impl Fn(&f32, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Some(Rc::new(f));
@@ -1655,16 +2044,39 @@ impl RenderOnce for Rating {
         let hover = *preview.read(cx);
         let value = self.value;
         let side = self.size;
-        let interactive = self.on_change.is_some();
+        let on_change = self.on_change.filter(|_| !self.disabled);
+        let interactive = on_change.is_some();
         let shown = hover.filter(|_| interactive).map_or(value, |i| i as f32 + 1.0);
         let gold = t.warning;
         let empty = t.fg_subtle;
-        let mut row = div().flex().flex_none().gap(px(3.0));
+        let max = self.max;
+        let mut row = div()
+            .id(self.id.clone())
+            .flex()
+            .flex_none()
+            .gap(px(3.0))
+            .rounded(px(8.0))
+            .when(self.disabled, |d| d.opacity(0.45))
+            .when_some(on_change.clone(), |d, f| {
+                tabbable(d, &t).on_key_down(move |e: &KeyDownEvent, window, cx| {
+                    let next = match e.keystroke.key.as_str() {
+                        "right" | "up" => (value.floor() + 1.0).min(max as f32),
+                        "left" | "down" => (value.ceil() - 1.0).max(0.0),
+                        "home" => 0.0,
+                        "end" => max as f32,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    if next != value {
+                        f(&next, window, cx);
+                    }
+                })
+            });
         for ix in 0..self.max {
             let part = (shown - ix as f32).clamp(0.0, 1.0);
             let id = sub_id(&self.id, ix);
             let lifted = hover == Some(ix) && interactive;
-            let change = self.on_change.clone();
+            let change = on_change.clone();
             let preview = preview.clone();
             let star = div()
                 .size(px(side + 6.0))

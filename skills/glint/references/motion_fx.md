@@ -149,6 +149,9 @@ Slides with arrows, dots, dragging and optional autoplay.
 
 ```rust
 pub fn new( id: impl Into<ElementId>, count: usize, slide: impl Fn(usize, &mut Window, &mut App) -> AnyElement + 'static, ) -> Self
+pub fn per_view(mut self, slides: usize) -> Self
+pub fn index(mut self, index: usize) -> Self
+pub fn on_change(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self
 pub fn height(mut self, height: f32) -> Self
 pub fn autoplay(mut self, seconds: f32) -> Self
 ```
@@ -534,6 +537,35 @@ fn carousel(_window: &mut Window, _cx: &mut App) -> AnyElement {
             })
             .autoplay(4.0),
         )
+        .into_any_element()
+}
+```
+
+### Carousel, several
+
+```rust
+fn carousel_many(window: &mut Window, cx: &mut App) -> AnyElement {
+    let at = keyed("at", window, cx, || 0usize);
+    let now = *at.read(cx);
+    column()
+        .w(px(480.0))
+        .child(
+            Carousel::new("mfx-many", 8, |ix, _, cx| {
+                div()
+                    .size_full()
+                    .p_1()
+                    .child(tile(format!("{}", ix + 1), cx).size_full())
+                    .into_any_element()
+            })
+            .height(110.0)
+            .per_view(3)
+            .index(now)
+            .on_change(move |to, _, cx| {
+                let to = *to;
+                update(&at, cx, |s| *s = to);
+            }),
+        )
+        .child(label(format!("First shown: {}", now + 1), cx))
         .into_any_element()
 }
 ```

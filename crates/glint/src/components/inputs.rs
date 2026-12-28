@@ -9,7 +9,7 @@ use gpui::{
     AnimationExt as _, ExternalPaths, Focusable as _, KeyDownEvent, PathBuilder, PathPromptOptions, Render,
     Rgba, Subscription, prelude::*,
 };
-use gpui_kit::component::input::{Backspace, Escape, InputEvent, MoveDown, MoveUp};
+use gpui_kit::component::input::{Backspace, Escape, InputEvent, MaskPattern, MoveDown, MoveUp};
 
 use crate::components::button::{Button, ButtonVariant, Size};
 use crate::input::{Input, InputState, Textarea, TextareaState};
@@ -116,6 +116,53 @@ fn read_area(state: &TextareaState) -> SharedString {
     state.value()
 }
 
+/// For values the app controls: returns `value` when it differs from what the app
+/// passed on the previous render, so it can be pushed into the component's state.
+pub(crate) fn follow<V: Clone + PartialEq + 'static>(
+    id: ElementId,
+    value: &Option<V>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<V> {
+    let last = keyed(id, window, cx, || None::<V>);
+    if *last.read(cx) == *value {
+        return None;
+    }
+    last.update(cx, |l, _| *l = value.clone());
+    value.clone()
+}
+
+/// Replace the text of a line unless it already says that. No change is reported.
+pub(crate) fn put_text(state: &Entity<InputState>, text: SharedString, window: &mut Window, cx: &mut App) {
+    if state.read(cx).value() != text {
+        state.update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+}
+
+/// `1234567.5` as `1,234,567.5`.
+fn grouped(number: &str, separator: char) -> String {
+    let (sign, rest) = match number.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", number),
+    };
+    let (whole, part) = match rest.find('.') {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let count = whole.chars().count();
+    let mut out = String::from(sign);
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (count - i).is_multiple_of(3) {
+            out.push(separator);
+        }
+        out.push(c);
+    }
+    out + part
+}
+
+type Check = Rc<dyn Fn(&str, &mut App) -> bool>;
+type Paste = Rc<dyn Fn(&gpui::ClipboardItem, &mut Window, &mut App) -> bool>;
+
 struct Shake {
     error: Option<SharedString>,
     since: Option<Instant>,
@@ -220,7 +267,15 @@ pub struct TextField {
     error: Option<SharedString>,
     clearable: bool,
     disabled: bool,
+    readonly: bool,
+    value: Option<SharedString>,
+    validate: Option<Check>,
+    number: Option<(char, usize)>,
+    prefix: Option<AnyElement>,
+    suffix: Option<AnyElement>,
+    on_paste: Option<Paste>,
     on_change: Option<ValueHandler<SharedString>>,
+    on_unmasked: Option<ValueHandler<SharedString>>,
     on_submit: Option<ValueHandler<SharedString>>,
 }
 
@@ -237,9 +292,72 @@ impl TextField {
             error: None,
             clearable: false,
             disabled: false,
+            readonly: false,
+            value: None,
+            validate: None,
+            number: None,
+            prefix: None,
+            suffix: None,
+            on_paste: None,
             on_change: None,
+            on_unmasked: None,
             on_submit: None,
         }
+    }
+
+    /// Set from the app: the field takes this text whenever it changes between renders.
+    pub fn value(mut self, value: impl Into<SharedString>) -> Self {
+        self.value = Some(value.into());
+        self
+    }
+
+    /// Text can be selected and copied but not edited.
+    pub fn readonly(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
+        self
+    }
+
+    /// Keystrokes and pastes that would make the text fail this check are refused.
+    pub fn validate(mut self, f: impl Fn(&str, &mut App) -> bool + 'static) -> Self {
+        self.validate = Some(Rc::new(f));
+        self
+    }
+
+    /// Takes digits only and groups the thousands as you type, keeping up to
+    /// `fraction` digits after a `.`. Use a separator other than `.`, e.g. `,` or a space.
+    pub fn number_mask(mut self, separator: char, fraction: usize) -> Self {
+        self.number = Some((separator, fraction));
+        self
+    }
+
+    /// An element inside the field, before the text.
+    pub fn prefix(mut self, prefix: impl IntoElement) -> Self {
+        self.prefix = Some(prefix.into_any_element());
+        self
+    }
+
+    /// An element inside the field, after the text.
+    pub fn suffix(mut self, suffix: impl IntoElement) -> Self {
+        self.suffix = Some(suffix.into_any_element());
+        self
+    }
+
+    /// Sees the clipboard before text is pasted; return `true` to take the paste over.
+    pub fn on_paste(
+        mut self,
+        f: impl Fn(&gpui::ClipboardItem, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.on_paste = Some(Rc::new(f));
+        self
+    }
+
+    /// Like [`Self::on_change`] but without the punctuation a mask adds.
+    pub fn on_unmasked_change(
+        mut self,
+        f: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_unmasked = Some(Rc::new(f));
+        self
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -300,24 +418,53 @@ impl RenderOnce for TextField {
         let t = cx.theme().clone();
         let id = self.id;
         // A mask brings its own placeholder, so its label cannot sit in the field.
+        let number = self.number.map(|(separator, fraction)| MaskPattern::Number {
+            separator: Some(separator),
+            fraction: Some(fraction),
+        });
+        // The state holds masked text, so values from the app are masked the same way.
+        let shape = |text: SharedString| number.as_ref().map_or(text.clone(), |m| m.mask(&text));
+        let value_prop = self.value.map(shape);
+        let initial_text = value_prop.clone().unwrap_or_else(|| shape(self.default_value));
         let floating = self.label.is_some() && self.mask.is_none();
         let placeholder = if floating {
             SharedString::default()
         } else {
             self.placeholder
         };
-        let (initial, mask) = (self.default_value, self.mask);
+        let (initial, mask) = (initial_text, self.mask);
         let state = window.use_keyed_state(sub_id(&id, "text"), cx, move |window, cx| {
             let mut input = InputState::new(window, cx);
-            if let Some(mask) = mask {
+            if let Some(number) = number {
+                input = input.mask_pattern(number).placeholder(placeholder);
+            } else if let Some(mask) = mask {
                 input = input.mask_pattern(&*mask);
             } else {
                 input = input.placeholder(placeholder);
             }
             input.default_value(initial)
         });
+        if let Some(text) = follow(sub_id(&id, "value"), &value_prop, window, cx) {
+            put_text(&state, text, window, cx);
+        }
+        if let Some(check) = self.validate {
+            state.update(cx, |s, cx| s.set_validator(move |text, cx| check(text, cx), cx));
+        }
         let events = bridge(sub_id(&id, "events"), &state, read_line, window, cx);
         let (change, submit) = (self.on_change.clone(), self.on_submit);
+        let change: Option<ValueHandler<SharedString>> = match self.on_unmasked.clone() {
+            Some(unmasked) => {
+                let state = state.clone();
+                Some(Rc::new(move |text, window, cx| {
+                    if let Some(change) = &change {
+                        change(text, window, cx);
+                    }
+                    let raw = state.read(cx).unmask_value();
+                    unmasked(&raw, window, cx);
+                }))
+            }
+            None => change,
+        };
         events.update(cx, |b, _| {
             b.change = change;
             b.submit = submit;
@@ -339,7 +486,11 @@ impl RenderOnce for TextField {
         let input = Input::new(&state)
             .appearance(false)
             .bordered(false)
-            .disabled(self.disabled);
+            .disabled(self.disabled)
+            .readonly(self.readonly)
+            .when_some(self.on_paste, |input, paste| {
+                input.on_paste(move |item, window, cx| paste(item, window, cx))
+            });
         let middle = match self.label.clone().filter(|_| floating) {
             Some(label) => div()
                 .relative()
@@ -363,11 +514,13 @@ impl RenderOnce for TextField {
             None => div().flex_1().min_w_0().child(input),
         };
 
-        let clear = (self.clearable && !value.is_empty() && !self.disabled).then(|| {
+        let editable = !self.disabled && !self.readonly;
+        let clear = (self.clearable && !value.is_empty() && editable).then(|| {
             let (state, change) = (state.clone(), self.on_change.clone());
+            let unmasked = self.on_unmasked.clone();
             mini(sub_id(&id, "clear"), "x", &t, move |window, cx| {
                 state.update(cx, |s, cx| s.set_value("", window, cx));
-                if let Some(change) = &change {
+                for change in [&change, &unmasked].into_iter().flatten() {
                     change(&SharedString::default(), window, cx);
                 }
             })
@@ -385,8 +538,10 @@ impl RenderOnce for TextField {
                         .child(Icon::new(icon).size(15.0).color(label_color)),
                 )
             })
+            .children(self.prefix.map(|p| div().flex_none().pl(px(10.0)).child(p)))
             .child(middle)
-            .children(clear.map(|c| div().pr(px(8.0)).child(c)));
+            .children(clear.map(|c| div().pr(px(8.0)).child(c)))
+            .children(self.suffix.map(|s| div().flex_none().pr(px(10.0)).child(s)));
 
         let heading = self.label.filter(|_| !floating).map(|label| caption(&t, label));
 
@@ -463,6 +618,9 @@ pub struct TextareaField {
     max_chars: Option<usize>,
     hint: Option<SharedString>,
     error: Option<SharedString>,
+    value: Option<SharedString>,
+    disabled: bool,
+    readonly: bool,
     on_change: Option<ValueHandler<SharedString>>,
 }
 
@@ -476,6 +634,9 @@ impl TextareaField {
             max_chars: None,
             hint: None,
             error: None,
+            value: None,
+            disabled: false,
+            readonly: false,
             on_change: None,
         }
     }
@@ -487,6 +648,24 @@ impl TextareaField {
 
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = placeholder.into();
+        self
+    }
+
+    /// Set from the app: the field takes this text whenever it changes between renders.
+    pub fn value(mut self, value: impl Into<SharedString>) -> Self {
+        self.value = Some(value.into());
+        self
+    }
+
+    /// Greyed out and not editable.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Text can be selected and copied but not edited.
+    pub fn readonly(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
         self
     }
 
@@ -524,6 +703,11 @@ impl RenderOnce for TextareaField {
         let id = self.id;
         let state =
             crate::input::textarea_state(sub_id(&id, "text"), self.placeholder, self.rows, window, cx);
+        if let Some(text) = follow(sub_id(&id, "value"), &self.value, window, cx)
+            && state.read(cx).value() != text
+        {
+            state.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
         let events = bridge(sub_id(&id, "events"), &state, read_area, window, cx);
         let change = self.on_change;
         events.update(cx, |b, _| b.change = change);
@@ -537,18 +721,25 @@ impl RenderOnce for TextareaField {
         let body = div()
             .w_full()
             .py(px(4.0))
-            .child(Textarea::new(&state).appearance(false).bordered(false));
+            .child(
+                Textarea::new(&state)
+                    .appearance(false)
+                    .bordered(false)
+                    .disabled(self.disabled)
+                    .readonly(self.readonly),
+            );
 
         div()
             .flex()
             .flex_col()
             .gap(px(5.0))
             .w_full()
+            .when(self.disabled, |d| d.opacity(0.5))
             .children(self.label.map(|l| caption(&t, l)))
             .child(div().relative().left(px(dx)).child(frame(
                 sub_id(&id, "frame"),
                 &t,
-                focused,
+                focused && !self.disabled,
                 error.is_some() || over,
                 body,
             )))
@@ -884,13 +1075,17 @@ struct Range {
     max: f64,
     step: f64,
     precision: usize,
+    separator: Option<char>,
 }
 
 impl Range {
     fn parse(self, text: &str) -> Option<f64> {
-        text.trim()
-            .replace(',', ".")
-            .parse::<f64>()
+        // Without grouping a comma is taken as the decimal point.
+        let text = match self.separator {
+            Some(separator) => text.trim().replace(separator, ""),
+            None => text.trim().replace(',', "."),
+        };
+        text.parse::<f64>()
             .ok()
             .filter(|v| v.is_finite())
     }
@@ -900,7 +1095,11 @@ impl Range {
     }
 
     fn format(self, v: f64) -> SharedString {
-        format!("{v:.*}", self.precision).into()
+        let plain = format!("{v:.*}", self.precision);
+        match self.separator {
+            Some(separator) => grouped(&plain, separator).into(),
+            None => plain.into(),
+        }
     }
 }
 
@@ -928,6 +1127,9 @@ pub struct NumberField {
     label: Option<SharedString>,
     suffix: Option<SharedString>,
     default_value: f64,
+    value: Option<f64>,
+    disabled: bool,
+    readonly: bool,
     range: Range,
     on_change: Option<ValueHandler<f64>>,
 }
@@ -939,11 +1141,15 @@ impl NumberField {
             label: None,
             suffix: None,
             default_value: 0.0,
+            value: None,
+            disabled: false,
+            readonly: false,
             range: Range {
                 min: f64::MIN,
                 max: f64::MAX,
                 step: 1.0,
                 precision: 0,
+                separator: None,
             },
             on_change: None,
         }
@@ -962,6 +1168,30 @@ impl NumberField {
 
     pub fn default_value(mut self, value: f64) -> Self {
         self.default_value = value;
+        self
+    }
+
+    /// Set from the app: the field takes this number whenever it changes between renders.
+    pub fn value(mut self, value: f64) -> Self {
+        self.value = Some(value);
+        self
+    }
+
+    /// Greyed out; typing, buttons and arrows do nothing.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Keeps the look, but the number cannot be changed.
+    pub fn readonly(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
+        self
+    }
+
+    /// Group the thousands with this character, e.g. `,` or a space (not `.`).
+    pub fn separator(mut self, separator: char) -> Self {
+        self.range.separator = Some(separator);
         self
     }
 
@@ -997,10 +1227,25 @@ impl RenderOnce for NumberField {
         let t = cx.theme().clone();
         let id = self.id;
         let range = self.range;
-        let initial = range.format(range.clamp(self.default_value));
+        let initial = range.format(range.clamp(self.value.unwrap_or(self.default_value)));
         let state = window.use_keyed_state(sub_id(&id, "text"), cx, move |window, cx| {
-            InputState::new(window, cx).default_value(initial)
+            let input = InputState::new(window, cx);
+            match range.separator {
+                Some(separator) => input.mask_pattern(MaskPattern::Number {
+                    separator: Some(separator),
+                    fraction: Some(range.precision),
+                }),
+                None => input,
+            }
+            .default_value(initial)
         });
+        if let Some(value) = follow(sub_id(&id, "value"), &self.value, window, cx)
+            // While the text already means this number, leave what is being typed alone.
+            && range.parse(&state.read(cx).value()) != Some(value)
+        {
+            put_text(&state, range.format(range.clamp(value)), window, cx);
+        }
+        let (disabled, locked) = (self.disabled, self.disabled || self.readonly);
         let events = bridge(sub_id(&id, "events"), &state, read_line, window, cx);
         let change = self.on_change.clone().map(|f| {
             let handler: ValueHandler<SharedString> = Rc::new(move |text, window, cx| {
@@ -1017,11 +1262,11 @@ impl RenderOnce for NumberField {
         };
         events.update(cx, |b, _| {
             b.change = change;
-            b.blur = Some(blur.clone());
-            b.submit = Some(blur);
+            b.blur = (!locked).then(|| blur.clone());
+            b.submit = (!locked).then_some(blur);
         });
 
-        let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        let focused = !disabled && state.read(cx).focus_handle(cx).is_focused(window);
         let current = range.parse(&state.read(cx).value()).unwrap_or(0.0);
 
         let stepper = |part: &str, icon: &'static str, delta: f64, off: bool| {
@@ -1031,7 +1276,7 @@ impl RenderOnce for NumberField {
                 .variant(ButtonVariant::Ghost)
                 .tone(Tone::Neutral)
                 .size(Size::Sm)
-                .disabled(off)
+                .disabled(off || locked)
                 .on_click(move |_, window, cx| step_number(&state, range, delta, &f, window, cx))
         };
         let body = div()
@@ -1046,7 +1291,13 @@ impl RenderOnce for NumberField {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&state).appearance(false).bordered(false)),
+                    .child(
+                        Input::new(&state)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(disabled)
+                            .readonly(self.readonly),
+                    ),
             )
             .children(self.suffix.map(|s| {
                 div()
@@ -1064,14 +1315,19 @@ impl RenderOnce for NumberField {
             .flex_col()
             .gap(px(5.0))
             .w_full()
+            .when(disabled, |d| d.opacity(0.5))
             .children(self.label.map(|l| caption(&t, l)))
             .capture_action(move |_: &MoveUp, window, cx| {
-                step_number(&up.0, range, range.step, &up.1, window, cx);
-                cx.stop_propagation();
+                if !locked {
+                    step_number(&up.0, range, range.step, &up.1, window, cx);
+                    cx.stop_propagation();
+                }
             })
             .capture_action(move |_: &MoveDown, window, cx| {
-                step_number(&down.0, range, -range.step, &down.1, window, cx);
-                cx.stop_propagation();
+                if !locked {
+                    step_number(&down.0, range, -range.step, &down.1, window, cx);
+                    cx.stop_propagation();
+                }
             })
             .child(frame(sub_id(&id, "frame"), &t, focused, false, body))
     }
@@ -1089,6 +1345,10 @@ pub struct PinInput {
     masked: bool,
     digits_only: bool,
     error: bool,
+    disabled: bool,
+    default_value: SharedString,
+    value: Option<SharedString>,
+    group: usize,
     on_change: Option<ValueHandler<SharedString>>,
     on_complete: Option<ValueHandler<SharedString>>,
 }
@@ -1101,6 +1361,10 @@ impl PinInput {
             masked: false,
             digits_only: true,
             error: false,
+            disabled: false,
+            default_value: SharedString::default(),
+            value: None,
+            group: 0,
             on_change: None,
             on_complete: None,
         }
@@ -1126,6 +1390,30 @@ impl PinInput {
         self
     }
 
+    /// Greyed out and deaf to keys.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// The code it starts with.
+    pub fn default_value(mut self, value: impl Into<SharedString>) -> Self {
+        self.default_value = value.into();
+        self
+    }
+
+    /// Set from the app: the boxes take this code whenever it changes between renders.
+    pub fn value(mut self, value: impl Into<SharedString>) -> Self {
+        self.value = Some(value.into());
+        self
+    }
+
+    /// A dash after every `size` boxes, e.g. 3 for `123-456`.
+    pub fn group(mut self, size: usize) -> Self {
+        self.group = size;
+        self
+    }
+
     pub fn on_change(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Some(Rc::new(f));
         self
@@ -1142,18 +1430,43 @@ impl RenderOnce for PinInput {
         let t = cx.theme().clone();
         let id = self.id;
         let (length, digits_only) = (self.length, self.digits_only);
-        let code = keyed(sub_id(&id, "code"), window, cx, String::new);
+        let fit = move |text: &str| -> String {
+            let fits = |c: &char| {
+                if digits_only {
+                    c.is_ascii_digit()
+                } else {
+                    c.is_alphanumeric()
+                }
+            };
+            text.chars().filter(fits).take(length).collect()
+        };
+        let initial = fit(self.value.as_ref().unwrap_or(&self.default_value));
+        let code = keyed(sub_id(&id, "code"), window, cx, move || initial);
+        if let Some(value) = follow(sub_id(&id, "value"), &self.value, window, cx) {
+            let next = fit(&value);
+            code.update(cx, |s, _| *s = next);
+        }
+        let disabled = self.disabled;
         let focus = window
             .use_keyed_state(sub_id(&id, "focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let focused = focus.is_focused(window);
+        let focused = !disabled && focus.is_focused(window);
         let chars: Vec<char> = code.read(cx).chars().collect();
         let error = self.error.then(|| SharedString::from("pin"));
         let dx = shake(sub_id(&id, "shake"), &error, window, cx);
 
         let mut boxes = div().flex().gap(px(8.0));
         for i in 0..length {
+            if self.group > 0 && i > 0 && i % self.group == 0 {
+                boxes = boxes.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_color(t.fg_subtle)
+                        .child(Icon::new("minus").size(14.0).color(t.fg_subtle)),
+                );
+            }
             let ch = chars.get(i).copied();
             let active = focused && i == chars.len().min(length - 1);
             let shown = ch.map(|c| {
@@ -1197,10 +1510,16 @@ impl RenderOnce for PinInput {
             .relative()
             .left(px(dx))
             .flex()
-            .cursor_text()
-            .track_focus(&focus)
-            .on_click(move |_, window, cx| window.focus(&click_focus, cx))
+            .when(disabled, |d| d.opacity(0.5))
+            .when(!disabled, |d| {
+                d.cursor_text()
+                    .track_focus(&focus.clone().tab_index(0).tab_stop(true))
+                    .on_click(move |_, window, cx| window.focus(&click_focus, cx))
+            })
             .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                if disabled {
+                    return;
+                }
                 let key = e.keystroke.key.as_str();
                 let command = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
                 let accepts = |c: &char| {
@@ -1436,6 +1755,10 @@ pub struct InputGroup {
     leading: Option<SharedString>,
     trailing: Option<SharedString>,
     action: Option<(SharedString, ValueHandler<SharedString>)>,
+    disabled: bool,
+    default_value: SharedString,
+    value: Option<SharedString>,
+    on_change: Option<ValueHandler<SharedString>>,
 }
 
 impl InputGroup {
@@ -1446,7 +1769,35 @@ impl InputGroup {
             leading: None,
             trailing: None,
             action: None,
+            disabled: false,
+            default_value: SharedString::default(),
+            value: None,
+            on_change: None,
         }
+    }
+
+    /// Greyed out; neither the field nor the button works.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// The text it starts with.
+    pub fn default_value(mut self, value: impl Into<SharedString>) -> Self {
+        self.default_value = value.into();
+        self
+    }
+
+    /// Set from the app: the field takes this text whenever it changes between renders.
+    pub fn value(mut self, value: impl Into<SharedString>) -> Self {
+        self.value = Some(value.into());
+        self
+    }
+
+    /// The text was edited.
+    pub fn on_change(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(f));
+        self
     }
 
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
@@ -1481,11 +1832,25 @@ impl RenderOnce for InputGroup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let id = self.id;
-        let state = crate::input::text_state(sub_id(&id, "text"), self.placeholder, window, cx);
+        let disabled = self.disabled;
+        let placeholder = self.placeholder;
+        let initial = self.value.clone().unwrap_or(self.default_value);
+        let state = window.use_keyed_state(sub_id(&id, "text"), cx, move |window, cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(initial)
+        });
+        if let Some(text) = follow(sub_id(&id, "value"), &self.value, window, cx) {
+            put_text(&state, text, window, cx);
+        }
         let events = bridge(sub_id(&id, "events"), &state, read_line, window, cx);
-        let submit = self.action.as_ref().map(|a| a.1.clone());
-        events.update(cx, |b, _| b.submit = submit);
-        let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        let submit = self.action.as_ref().map(|a| a.1.clone()).filter(|_| !disabled);
+        let change = self.on_change;
+        events.update(cx, |b, _| {
+            b.submit = submit;
+            b.change = change;
+        });
+        let focused = !disabled && state.read(cx).focus_handle(cx).is_focused(window);
 
         let addon = |text: SharedString| {
             div()
@@ -1504,6 +1869,7 @@ impl RenderOnce for InputGroup {
                 Button::new(sub_id(&id, "action"))
                     .label(label)
                     .size(Size::Sm)
+                    .disabled(disabled)
                     .on_click(move |_, window, cx| {
                         let value = state.read(cx).value();
                         f(&value, window, cx)
@@ -1521,7 +1887,12 @@ impl RenderOnce for InputGroup {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&state).appearance(false).bordered(false)),
+                    .child(
+                        Input::new(&state)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(disabled),
+                    ),
             )
             .children(
                 self.trailing
@@ -1531,6 +1902,7 @@ impl RenderOnce for InputGroup {
 
         div()
             .w_full()
+            .when(disabled, |d| d.opacity(0.5))
             .child(frame(sub_id(&id, "frame"), &t, focused, false, body))
     }
 }
@@ -1718,6 +2090,8 @@ pub struct Field {
     required: bool,
     hint: Option<SharedString>,
     error: Option<SharedString>,
+    horizontal: bool,
+    label_width: f32,
     children: Vec<AnyElement>,
 }
 
@@ -1729,8 +2103,22 @@ impl Field {
             required: false,
             hint: None,
             error: None,
+            horizontal: false,
+            label_width: 120.0,
             children: Vec::new(),
         }
+    }
+
+    /// The label sits to the left of the control.
+    pub fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        self
+    }
+
+    /// Width of the label column of a horizontal field; 120 unless set.
+    pub fn label_width(mut self, width: f32) -> Self {
+        self.label_width = width;
+        self
     }
 
     pub fn required(mut self) -> Self {
@@ -1758,22 +2146,40 @@ impl gpui::ParentElement for Field {
 impl RenderOnce for Field {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
+        let label = div()
+            .flex()
+            .gap(px(3.0))
+            .child(caption(&t, self.label))
+            .when(self.required, |d| {
+                d.child(div().text_size(px(12.0)).text_color(t.danger).child("*"))
+            });
+        let below = message(&self.id, &t, self.error, self.hint);
+        if self.horizontal {
+            return div()
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .w_full()
+                .child(label.flex_none().w(px(self.label_width)).pt(px(9.0)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(5.0))
+                        .children(self.children)
+                        .children(below),
+                );
+        }
         div()
             .flex()
             .flex_col()
             .gap(px(5.0))
             .w_full()
-            .child(
-                div()
-                    .flex()
-                    .gap(px(3.0))
-                    .child(caption(&t, self.label))
-                    .when(self.required, |d| {
-                        d.child(div().text_size(px(12.0)).text_color(t.danger).child("*"))
-                    }),
-            )
+            .child(label)
             .children(self.children)
-            .children(message(&self.id, &t, self.error, self.hint))
+            .children(below)
     }
 }
 
@@ -1837,6 +2243,7 @@ impl RenderOnce for Fieldset {
 #[derive(IntoElement)]
 pub struct Form {
     columns: usize,
+    horizontal: Option<f32>,
     children: Vec<AnyElement>,
     actions: Vec<AnyElement>,
 }
@@ -1851,6 +2258,7 @@ impl Form {
     pub fn new() -> Self {
         Form {
             columns: 1,
+            horizontal: None,
             children: Vec::new(),
             actions: Vec::new(),
         }
@@ -1863,6 +2271,23 @@ impl Form {
 
     pub fn action(mut self, action: impl IntoElement) -> Self {
         self.actions.push(action.into_any_element());
+        self
+    }
+
+    /// Labels of the fields added with [`Self::field`] sit on the left, this wide.
+    /// Call it before adding the fields.
+    pub fn horizontal(mut self, label_width: f32) -> Self {
+        self.horizontal = Some(label_width);
+        self
+    }
+
+    /// A [`Field`] that follows the form's label layout.
+    pub fn field(mut self, field: Field) -> Self {
+        let field = match self.horizontal {
+            Some(width) => field.horizontal().label_width(width),
+            None => field,
+        };
+        self.children.push(field.into_any_element());
         self
     }
 }
@@ -2445,14 +2870,19 @@ impl Hsv {
         Self::from_rgb(c.r, c.g, c.b)
     }
 
-    fn from_hex(text: &str) -> Option<Self> {
+    /// The colour and, when the text has eight digits, its opacity.
+    fn from_hex(text: &str) -> Option<(Self, Option<f32>)> {
         let hex = text.trim().trim_start_matches('#');
-        if hex.len() != 6 {
+        if hex.len() != 6 && hex.len() != 8 {
             return None;
         }
-        let n = u32::from_str_radix(hex, 16).ok()?;
+        let n = u32::from_str_radix(&hex[..6], 16).ok()?;
         let part = |shift: u32| ((n >> shift) & 0xff) as f32 / 255.0;
-        Some(Self::from_rgb(part(16), part(8), part(0)))
+        let alpha = match hex.get(6..).filter(|a| !a.is_empty()) {
+            Some(a) => Some(u8::from_str_radix(a, 16).ok()? as f32 / 255.0),
+            None => None,
+        };
+        Some((Self::from_rgb(part(16), part(8), part(0)), alpha))
     }
 }
 
@@ -2463,11 +2893,20 @@ pub fn to_hex(color: Hsla) -> String {
     format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
 }
 
-/// What is being dragged in a colour picker: which one, and the hue bar or the square.
+/// `#rrggbbaa`: [`to_hex`] with the opacity.
+pub fn to_hex_alpha(color: Hsla) -> String {
+    format!("{}{:02x}", to_hex(color), (color.a.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+const SQUARE: u8 = 0;
+const HUE: u8 = 1;
+const ALPHA: u8 = 2;
+
+/// What is being dragged in a colour picker: which one, and which of its areas.
 #[derive(Clone)]
 struct ColorDrag {
     id: ElementId,
-    hue: bool,
+    part: u8,
 }
 
 impl Render for ColorDrag {
@@ -2484,12 +2923,16 @@ fn unit(position: Pixels, start: Pixels, length: Pixels) -> f32 {
     (f32::from(position - start) / length).clamp(0.0, 1.0)
 }
 
-/// A saturation square, a hue bar, a hex field and optional presets.
+/// A saturation square, a hue bar, an optional opacity bar, a hex field and presets.
 #[derive(IntoElement)]
 pub struct ColorPicker {
     id: ElementId,
     default_color: Option<Hsla>,
     presets: Vec<Hsla>,
+    value: Option<Hsla>,
+    alpha: bool,
+    popover: bool,
+    disabled: bool,
     on_change: Option<ValueHandler<Hsla>>,
 }
 
@@ -2499,12 +2942,40 @@ impl ColorPicker {
             id: id.into(),
             default_color: None,
             presets: Vec::new(),
+            value: None,
+            alpha: false,
+            popover: false,
+            disabled: false,
             on_change: None,
         }
     }
 
     pub fn default_color(mut self, color: Hsla) -> Self {
         self.default_color = Some(color);
+        self
+    }
+
+    /// Set from the app: the picker takes this colour whenever it changes between renders.
+    pub fn value(mut self, color: Hsla) -> Self {
+        self.value = Some(color);
+        self
+    }
+
+    /// Adds an opacity bar; the hex field then shows `#rrggbbaa`.
+    pub fn alpha(mut self) -> Self {
+        self.alpha = true;
+        self
+    }
+
+    /// Show only a swatch button that opens the picker in a floating panel.
+    pub fn popover(mut self) -> Self {
+        self.popover = true;
+        self
+    }
+
+    /// Greyed out and not clickable.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -2526,27 +2997,51 @@ impl RenderOnce for ColorPicker {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let id = self.id;
-        let initial = Hsv::from_color(self.default_color.unwrap_or(t.accent));
+        let (with_alpha, disabled) = (self.alpha, self.disabled);
+        let first = self.value.or(self.default_color).unwrap_or(t.accent);
+        let initial = (Hsv::from_color(first), if with_alpha { first.a } else { 1.0 });
+        let text_of = move |color: Hsla| {
+            if with_alpha {
+                to_hex_alpha(color)
+            } else {
+                to_hex(color)
+            }
+        };
         let picked = keyed(sub_id(&id, "hsv"), window, cx, move || initial);
         let hex = window.use_keyed_state(sub_id(&id, "hex"), cx, move |window, cx| {
-            InputState::new(window, cx).default_value(to_hex(initial.to_color()))
+            InputState::new(window, cx).default_value(text_of(first))
         });
+        if let Some(color) = follow(sub_id(&id, "value"), &self.value, window, cx) {
+            let (hsv, alpha) = *picked.read(cx);
+            let mut now = hsv.to_color();
+            now.a = alpha;
+            // The same colour keeps its hue, which black and grey would lose.
+            if text_of(now) != text_of(color) {
+                let next = (Hsv::from_color(color), if with_alpha { color.a } else { 1.0 });
+                picked.update(cx, |p, _| *p = next);
+                put_text(&hex, text_of(color).into(), window, cx);
+            }
+        }
         let events = bridge(sub_id(&id, "events"), &hex, read_line, window, cx);
         let square_area = crate::overlay::trigger_bounds(sub_id(&id, "sv-area"), window, cx);
         let hue_area = crate::overlay::trigger_bounds(sub_id(&id, "hue-area"), window, cx);
+        let alpha_area = crate::overlay::trigger_bounds(sub_id(&id, "alpha-area"), window, cx);
+        let button_area = crate::overlay::trigger_bounds(sub_id(&id, "button-area"), window, cx);
+        let open = keyed(sub_id(&id, "open"), window, cx, || false);
         let on_change = self.on_change;
 
         // Every way of choosing ends here; `write_hex` is off while the hex field is typed in.
-        let set: Rc<dyn Fn(Hsv, bool, &mut Window, &mut App)> = {
+        let set: Rc<dyn Fn(Hsv, f32, bool, &mut Window, &mut App)> = {
             let (picked, hex) = (picked.clone(), hex.clone());
-            Rc::new(move |next, write_hex, window, cx| {
-                if *picked.read(cx) == next {
+            Rc::new(move |next, alpha, write_hex, window, cx| {
+                if disabled || *picked.read(cx) == (next, alpha) {
                     return;
                 }
-                update(&picked, cx, |s| *s = next);
-                let color = next.to_color();
+                update(&picked, cx, |s| *s = (next, alpha));
+                let mut color = next.to_color();
+                color.a = alpha;
                 if write_hex {
-                    hex.update(cx, |s, cx| s.set_value(to_hex(color), window, cx));
+                    hex.update(cx, |s, cx| s.set_value(text_of(color), window, cx));
                 }
                 if let Some(on_change) = &on_change {
                     on_change(&color, window, cx);
@@ -2554,17 +3049,20 @@ impl RenderOnce for ColorPicker {
             })
         };
         let typed: ValueHandler<SharedString> = {
-            let set = set.clone();
+            let (set, picked) = (set.clone(), picked.clone());
             Rc::new(move |text, window, cx| {
-                if let Some(next) = Hsv::from_hex(text) {
-                    set(next, false, window, cx);
+                if let Some((next, alpha)) = Hsv::from_hex(text) {
+                    let alpha = alpha.filter(|_| with_alpha).unwrap_or(picked.read(cx).1);
+                    set(next, alpha, false, window, cx);
                 }
             })
         };
         events.update(cx, |b, _| b.change = Some(typed));
 
-        let now = *picked.read(cx);
-        let color = now.to_color();
+        let (now, alpha) = *picked.read(cx);
+        let solid = now.to_color();
+        let mut color = solid;
+        color.a = alpha;
         let pure = Hsv {
             h: now.h,
             s: 1.0,
@@ -2586,44 +3084,52 @@ impl RenderOnce for ColorPicker {
                 .shadow(t.shadow_sm())
         };
 
-        // Turns a window position into a new colour, for both the square and the hue bar.
-        let pick: Rc<dyn Fn(bool, Point<Pixels>, &mut Window, &mut App)> = {
-            let (picked, square_area, hue_area, set) =
-                (picked.clone(), square_area.clone(), hue_area.clone(), set.clone());
-            Rc::new(move |hue, at, window, cx| {
-                let mut next = *picked.read(cx);
-                if hue {
-                    let b = hue_area.read(cx).0;
-                    next.h = unit(at.x, b.origin.x, b.size.width).min(0.999);
-                } else {
-                    let b = square_area.read(cx).0;
-                    next.s = unit(at.x, b.origin.x, b.size.width);
-                    next.v = 1.0 - unit(at.y, b.origin.y, b.size.height);
+        // Turns a window position into a new colour, for the square and both bars.
+        let pick: Rc<dyn Fn(u8, Point<Pixels>, &mut Window, &mut App)> = {
+            let (picked, set) = (picked.clone(), set.clone());
+            let (square_area, hue_area, alpha_area) =
+                (square_area.clone(), hue_area.clone(), alpha_area.clone());
+            Rc::new(move |part, at, window, cx| {
+                let (mut next, mut alpha) = *picked.read(cx);
+                match part {
+                    HUE => {
+                        let b = hue_area.read(cx).0;
+                        next.h = unit(at.x, b.origin.x, b.size.width).min(0.999);
+                    }
+                    ALPHA => {
+                        let b = alpha_area.read(cx).0;
+                        alpha = unit(at.x, b.origin.x, b.size.width);
+                    }
+                    _ => {
+                        let b = square_area.read(cx).0;
+                        next.s = unit(at.x, b.origin.x, b.size.width);
+                        next.v = 1.0 - unit(at.y, b.origin.y, b.size.height);
+                    }
                 }
-                set(next, true, window, cx);
+                set(next, alpha, true, window, cx);
             })
         };
-        let area = |hue: bool| {
+        let area = |part: u8| {
             let (down, drag, own) = (pick.clone(), pick.clone(), id.clone());
-            let marker = ColorDrag { id: id.clone(), hue };
+            let marker = ColorDrag { id: id.clone(), part };
             div()
-                .id(sub_id(&id, if hue { "hue" } else { "sv" }))
+                .id(sub_id(&id, format!("area-{part}")))
                 .relative()
                 .w_full()
                 .cursor_crosshair()
                 .on_mouse_down(MouseButton::Left, move |e, window, cx| {
-                    down(hue, e.position, window, cx)
+                    down(part, e.position, window, cx)
                 })
                 .on_drag(marker, |m, _, _, cx| cx.new(|_| m.clone()))
                 .on_drag_move::<ColorDrag>(move |e, window, cx| {
                     let marker = e.drag(cx);
-                    if marker.id == own && marker.hue == hue {
-                        drag(hue, e.event.position, window, cx);
+                    if marker.id == own && marker.part == part {
+                        drag(part, e.event.position, window, cx);
                     }
                 })
         };
 
-        let square = area(false)
+        let square = area(SQUARE)
             .h(px(SQUARE_HEIGHT))
             .child(crate::overlay::probe(&square_area))
             .child(layer().bg(linear_gradient(
@@ -2654,11 +3160,23 @@ impl RenderOnce for ColorPicker {
                 linear_color_stop(at(i + 1), 1.0),
             )));
         }
-        let hue = area(true)
+        let hue = area(HUE)
             .h(px(12.0))
             .child(crate::overlay::probe(&hue_area))
             .child(bar)
             .child(knob(now.h * PICKER_WIDTH, 6.0));
+        let opacity = with_alpha.then(|| {
+            area(ALPHA)
+                .h(px(12.0))
+                .bg(t.surface_sunken)
+                .child(crate::overlay::probe(&alpha_area))
+                .child(layer().bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(solid.opacity(0.0), 0.0),
+                    linear_color_stop(solid, 1.0),
+                )))
+                .child(knob(alpha * PICKER_WIDTH, 6.0))
+        });
 
         let hex_focused = hex.read(cx).focus_handle(cx).is_focused(window);
         let hex_row = div()
@@ -2678,11 +3196,12 @@ impl RenderOnce for ColorPicker {
                     &t,
                     hex_focused,
                     false,
-                    div()
-                        .h(px(34.0))
-                        .flex()
-                        .items_center()
-                        .child(Input::new(&hex).appearance(false).bordered(false)),
+                    div().h(px(34.0)).flex().items_center().child(
+                        Input::new(&hex)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(disabled),
+                    ),
                 )),
             );
 
@@ -2690,10 +3209,12 @@ impl RenderOnce for ColorPicker {
             let set = set.clone();
             ColorSwatches::new(sub_id(&id, "presets"), self.presets)
                 .size(18.0)
-                .on_change_color(move |c, window, cx| set(Hsv::from_color(*c), true, window, cx))
+                .on_change_color(move |c, window, cx| {
+                    set(Hsv::from_color(*c), alpha, true, window, cx)
+                })
         });
 
-        div()
+        let body = div()
             .flex()
             .flex_col()
             .flex_none()
@@ -2701,8 +3222,68 @@ impl RenderOnce for ColorPicker {
             .w(px(PICKER_WIDTH + 2.0))
             .child(square)
             .child(hue)
+            .children(opacity)
             .child(hex_row)
-            .children(presets)
+            .children(presets);
+        if !self.popover {
+            return body.when(disabled, |d| d.opacity(0.5)).into_any_element();
+        }
+
+        let trigger = button_area.read(cx).0;
+        let toggle = open.clone();
+        let button = div()
+            .id(sub_id(&id, "open-button"))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.0))
+            .h(px(36.0))
+            .px(px(8.0))
+            .rounded(px(t.radius - 2.0))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface)
+            .child(crate::overlay::probe(&button_area))
+            .child(div().size(px(20.0)).rounded(px(5.0)).bg(color))
+            .child(div().font_family(t.mono_family.clone()).child(text_of(color)))
+            .when(disabled, |d| d.opacity(0.5))
+            .when(!disabled, |d| {
+                d.cursor_pointer()
+                    .tab_index(0)
+                    .on_click(move |_, _, cx| update(&toggle, cx, |o| *o = !*o))
+            });
+        let close = open.clone();
+        let panel = (*open.read(cx) && !disabled).then(|| {
+            let panel = div()
+                .p(px(10.0))
+                .rounded(px(t.radius))
+                .border_1()
+                .border_color(t.border_strong)
+                .bg(t.surface_raised)
+                .shadow(t.shadow_lg())
+                .text_color(t.fg)
+                .text_size(px(13.0))
+                .on_mouse_down_out(move |e, _, cx| {
+                    // The button closes the panel itself.
+                    if !trigger.contains(&e.position) {
+                        update(&close, cx, |o| *o = false);
+                    }
+                })
+                .child(body);
+            crate::overlay::floating(
+                trigger,
+                gpui::Anchor::TopLeft,
+                gpui::Anchor::BottomLeft,
+                6.0,
+                motion::enter(sub_id(&id, "panel-in"), (0.0, -6.0), 180, panel),
+            )
+        });
+        div()
+            .flex_none()
+            .child(button)
+            .children(panel)
+            .into_any_element()
     }
 }
 

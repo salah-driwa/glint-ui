@@ -30,5 +30,8 @@ pub fn pill(mut self) -> Self
 pub fn loading(mut self, loading: bool) -> Self
 pub fn disabled(mut self, disabled: bool) -> Self
 pub fn full_width(mut self) -> Self
+pub fn selected(mut self, selected: bool) -> Self
+pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self
+pub fn track_focus(mut self, handle: &FocusHandle) -> Self
 pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self
 ```

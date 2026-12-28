@@ -7,6 +7,9 @@ use gpui::{
     AnimationExt as _, BoxShadow, ClickEvent, Div, DragMoveEvent, Render, ScrollHandle, Stateful, prelude::*,
 };
 
+pub use gpui_kit::base::{GridArea, GridItem, GridLayout, GridLayoutEvent, GridLayoutState};
+use gpui_kit::base::Transition;
+use crate::components::button::focus_ring;
 use crate::components::button::{Button, ButtonVariant, Size};
 use crate::prelude::*;
 use crate::presence::presence;
@@ -1109,6 +1112,7 @@ pub struct AccordionItem {
     description: Option<SharedString>,
     icon: Option<SharedString>,
     children: Vec<AnyElement>,
+    disabled: bool,
 }
 
 impl AccordionItem {
@@ -1118,7 +1122,14 @@ impl AccordionItem {
             description: None,
             icon: None,
             children: Vec::new(),
+            disabled: false,
         }
+    }
+
+    /// Greyed out; it cannot be opened or closed.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     pub fn description(mut self, text: impl Into<SharedString>) -> Self {
@@ -1145,6 +1156,8 @@ pub struct Accordion {
     items: Vec<AccordionItem>,
     multiple: bool,
     default_open: Vec<usize>,
+    open: Option<Vec<usize>>,
+    on_toggle: Option<ValueHandler<Vec<usize>>>,
     separated: bool,
     compact: bool,
     radius: Option<f32>,
@@ -1158,6 +1171,8 @@ impl Accordion {
             items: Vec::new(),
             multiple: false,
             default_open: Vec::new(),
+            open: None,
+            on_toggle: None,
             separated: false,
             compact: false,
             radius: None,
@@ -1201,6 +1216,18 @@ impl Accordion {
         self.default_open.push(ix);
         self
     }
+
+    /// Control which rows are open. Without this the accordion keeps track itself.
+    pub fn open(mut self, open: impl IntoIterator<Item = usize>) -> Self {
+        self.open = Some(open.into_iter().collect());
+        self
+    }
+
+    /// Told which rows should be open after a click or key press.
+    pub fn on_toggle(mut self, f: impl Fn(&Vec<usize>, &mut Window, &mut App) + 'static) -> Self {
+        self.on_toggle = Some(Rc::new(f));
+        self
+    }
 }
 
 impl RenderOnce for Accordion {
@@ -1208,7 +1235,8 @@ impl RenderOnce for Accordion {
         let t = cx.theme().clone();
         let initial = self.default_open.clone();
         let state = keyed(sub_id(&self.id, "open"), window, cx, move || initial);
-        let opened = state.read(cx).clone();
+        let controlled = self.open.is_some();
+        let opened = self.open.clone().unwrap_or_else(|| state.read(cx).clone());
         let multiple = self.multiple;
 
         let (separated, radius) = (self.separated, self.radius.unwrap_or(t.radius));
@@ -1239,6 +1267,10 @@ impl RenderOnce for Accordion {
             let hovered = keyed(sub_id(&id, "hover"), window, cx, || false);
             let hover = *hovered.read(cx);
             let state = state.clone();
+            let off = item.disabled;
+            let ring = focus_ring(&t);
+            let toggle = self.on_toggle.clone();
+            let opened_now = opened.clone();
 
             let marker = div()
                 .absolute()
@@ -1273,8 +1305,8 @@ impl RenderOnce for Accordion {
                 .px_4()
                 .min_h(px(height))
                 .py_1()
-                .cursor_pointer()
-                .when(hover, |d| d.bg(t.surface_raised))
+                .when(off, |d| d.opacity(0.4))
+                .when(hover && !off, |d| d.bg(t.surface_raised))
                 .child(marker)
                 .when_some(item.icon, |d, name| {
                     let color = if open { t.accent } else { t.fg_muted };
@@ -1303,17 +1335,29 @@ impl RenderOnce for Accordion {
                     let over = *over;
                     update(&hovered, cx, |h| *h = over);
                 })
-                .on_click(move |_, _, cx| {
-                    update(&state, cx, |opened| {
-                        if let Some(at) = opened.iter().position(|o| *o == ix) {
-                            opened.remove(at);
-                        } else {
-                            if !multiple {
-                                opened.clear();
+                // Enter and Space open the focused row.
+                .when(!off, |d| {
+                    d.cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(move |s| s.shadow(ring))
+                        .on_click(move |_, window, cx| {
+                            let mut next = opened_now.clone();
+                            if let Some(at) = next.iter().position(|o| *o == ix) {
+                                next.remove(at);
+                            } else {
+                                if !multiple {
+                                    next.clear();
+                                }
+                                next.push(ix);
                             }
-                            opened.push(ix);
-                        }
-                    })
+                            if !controlled {
+                                let next = next.clone();
+                                update(&state, cx, |opened| *opened = next);
+                            }
+                            if let Some(toggle) = &toggle {
+                                toggle(&next, window, cx);
+                            }
+                        })
                 });
 
             let row = div()
@@ -1475,6 +1519,7 @@ pub struct ScrollArea {
     fade: Option<Hsla>,
     scrollbar: ScrollbarStyle,
     children: Vec<AnyElement>,
+    horizontal: bool,
 }
 
 impl ScrollArea {
@@ -1486,7 +1531,14 @@ impl ScrollArea {
             fade: None,
             scrollbar: ScrollbarStyle::default().width(5.0).hover_width(9.0),
             children: Vec::new(),
+            horizontal: false,
         }
+    }
+
+    /// Scroll sideways: the children sit in a row.
+    pub fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        self
     }
 
     /// How the scrollbar looks.
@@ -1538,15 +1590,17 @@ impl RenderOnce for ScrollArea {
             range: 0.0,
         });
         let handle = state.read(cx).handle.clone();
-        let range = handle.max_offset().y.as_f32().max(0.0);
-        let scrolled = (-handle.offset().y.as_f32()).clamp(0.0, range);
+        let across = self.horizontal;
+        let along = move |p: Point<Pixels>| if across { p.x.as_f32() } else { p.y.as_f32() };
+        let range = along(handle.max_offset()).max(0.0);
+        let scrolled = (-along(handle.offset())).clamp(0.0, range);
         let fade = self.fade.unwrap_or(t.surface);
 
         let watch = {
             let state = state.clone();
             canvas(
                 move |_, window, cx| {
-                    let now = state.read(cx).handle.max_offset().y.as_f32();
+                    let now = along(state.read(cx).handle.max_offset());
                     if (state.read(cx).range - now).abs() > 0.5 {
                         let state = state.clone();
                         window.on_next_frame(move |_, cx| update(&state, cx, |s| s.range = now));
@@ -1562,13 +1616,15 @@ impl RenderOnce for ScrollArea {
             let (from, to) = if top { (1.0, 0.0) } else { (0.0, 1.0) };
             div()
                 .absolute()
-                .left_0()
-                .w_full()
-                .h(px(28.0))
-                .map(|d| if top { d.top_0() } else { d.bottom_0() })
+                .map(|d| match (across, top) {
+                    (false, true) => d.left_0().w_full().h(px(28.0)).top_0(),
+                    (false, false) => d.left_0().w_full().h(px(28.0)).bottom_0(),
+                    (true, true) => d.top_0().h_full().w(px(28.0)).left_0(),
+                    (true, false) => d.top_0().h_full().w(px(28.0)).right_0(),
+                })
                 .opacity(strength)
                 .bg(linear_gradient(
-                    180.0,
+                    if across { 90.0 } else { 180.0 },
                     linear_color_stop(fade.opacity(from), 0.0),
                     linear_color_stop(fade.opacity(to), 1.0),
                 ))
@@ -1579,15 +1635,28 @@ impl RenderOnce for ScrollArea {
             .w_full()
             .map(|d| match self.height {
                 Some(h) => d.h(px(h)).flex_none(),
-                None => d.h_full(),
+                // A sideways strip is as tall as what it holds.
+                None => d.when(!across, |d| d.h_full()),
             })
             .child(
                 div()
                     .id(self.id.clone())
-                    .size_full()
-                    .overflow_y_scroll()
+                    .w_full()
+                    .when(!across || self.height.is_some(), |d| d.h_full())
+                    .map(|d| {
+                        if across {
+                            d.flex().overflow_x_scroll()
+                        } else {
+                            d.overflow_y_scroll()
+                        }
+                    })
                     .track_scroll(&handle)
-                    .child(div().flex().flex_col().children(self.children)),
+                    .child(
+                        div()
+                            .flex()
+                            .map(|d| if across { d.flex_none() } else { d.flex_col() })
+                            .children(self.children),
+                    ),
             )
             .child(watch)
             .when(self.shadows && scrolled > 0.5, |d| {
@@ -1596,7 +1665,11 @@ impl RenderOnce for ScrollArea {
             .when(self.shadows && range - scrolled > 0.5, |d| {
                 d.child(edge(false, ((range - scrolled) / 24.0).min(1.0)))
             })
-            .child(Scrollbar::new(sub_id(&self.id, "scrollbar"), &handle).style(self.scrollbar))
+            .child(
+                Scrollbar::new(sub_id(&self.id, "scrollbar"), &handle)
+                    .style(self.scrollbar)
+                    .map(|bar| if across { bar.horizontal() } else { bar }),
+            )
     }
 }
 
@@ -1783,6 +1856,279 @@ impl RenderOnce for Splitter {
                 }
             })
     }
+}
+
+// ---------------------------------------------------------------- SplitPanes
+
+/// One pane of [`SplitPanes`]: its content, starting share and how small or large it may get.
+pub struct SplitPane {
+    content: AnyElement,
+    size: Option<f32>,
+    min: f32,
+    max: f32,
+}
+
+impl SplitPane {
+    /// A pane holding `content`. Panes without a size share what is left equally.
+    pub fn new(content: impl IntoElement) -> Self {
+        SplitPane {
+            content: content.into_any_element(),
+            size: None,
+            min: 0.1,
+            max: 1.0,
+        }
+    }
+
+    /// Its starting share of the whole, 0 to 1.
+    pub fn size(mut self, share: f32) -> Self {
+        self.size = Some(share.clamp(0.0, 1.0));
+        self
+    }
+
+    /// The smallest and largest share it can be dragged to.
+    pub fn range(mut self, min: f32, max: f32) -> Self {
+        self.min = min.clamp(0.0, 1.0);
+        self.max = max.clamp(self.min, 1.0);
+        self
+    }
+}
+
+/// Move the bar after pane `at` to `position` (0 to 1 from the start), trading space between the
+/// two panes beside it and keeping both inside their ranges.
+fn move_bar(shares: &mut [f32], ranges: &[(f32, f32)], at: usize, position: f32) {
+    let before: f32 = shares[..at].iter().sum();
+    let pair = shares[at] + shares[at + 1];
+    let (low, high) = (
+        ranges[at].0.max(pair - ranges[at + 1].1),
+        ranges[at].1.min(pair - ranges[at + 1].0),
+    );
+    if low <= high {
+        let first = (position - before).clamp(low, high);
+        shares[at] = first;
+        shares[at + 1] = pair - first;
+    }
+}
+
+/// Any number of panes with draggable bars between them. Double click a bar to reset.
+#[derive(IntoElement)]
+pub struct SplitPanes {
+    id: ElementId,
+    panes: Vec<SplitPane>,
+    vertical: bool,
+    height: f32,
+    on_change: Option<ValueHandler<Vec<f32>>>,
+}
+
+impl SplitPanes {
+    /// Panes side by side.
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        SplitPanes {
+            id: id.into(),
+            panes: Vec::new(),
+            vertical: false,
+            height: 220.0,
+            on_change: None,
+        }
+    }
+
+    /// Add the next pane.
+    pub fn pane(mut self, pane: SplitPane) -> Self {
+        self.panes.push(pane);
+        self
+    }
+
+    /// Panes above each other instead.
+    pub fn vertical(mut self) -> Self {
+        self.vertical = true;
+        self
+    }
+
+    /// The height of the whole box.
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// Told every pane's share while a bar is dragged.
+    pub fn on_change(mut self, f: impl Fn(&Vec<f32>, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(f));
+        self
+    }
+}
+
+#[derive(Clone)]
+struct BarDrag(ElementId, usize);
+
+impl gpui::Render for BarDrag {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+impl RenderOnce for SplitPanes {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let count = self.panes.len();
+        let given: f32 = self.panes.iter().filter_map(|p| p.size).sum();
+        let free = self.panes.iter().filter(|p| p.size.is_none()).count();
+        let each = (1.0 - given).max(0.0) / free.max(1) as f32;
+        let mut initial: Vec<f32> = self.panes.iter().map(|p| p.size.unwrap_or(each)).collect();
+        let total: f32 = initial.iter().sum();
+        initial.iter_mut().for_each(|s| *s /= total.max(0.001));
+        let ranges: Vec<(f32, f32)> = self.panes.iter().map(|p| (p.min, p.max)).collect();
+        let start = initial.clone();
+        let state = keyed(sub_id(&self.id, "shares"), window, cx, move || start);
+        if state.read(cx).len() != count {
+            let fresh = initial.clone();
+            state.update(cx, |s, _| *s = fresh);
+        }
+        let shares = state.read(cx).clone();
+        let vertical = self.vertical;
+
+        let mut whole = div()
+            .flex()
+            .map(|d| if vertical { d.flex_col() } else { d.flex_row() })
+            .flex_none()
+            .w_full()
+            .h(px(self.height))
+            .overflow_hidden()
+            .rounded(px(t.radius))
+            .border_1()
+            .border_color(t.border);
+        for (ix, pane) in self.panes.into_iter().enumerate() {
+            let share = shares[ix];
+            whole = whole.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    // Shares of what the bars leave over.
+                    .flex_basis(relative(share))
+                    .flex_shrink(1.0)
+                    .child(pane.content),
+            );
+            if ix + 1 == count {
+                break;
+            }
+            let (reset, initial) = (state.clone(), initial.clone());
+            whole = whole.child(
+                div()
+                    .id(sub_id(&self.id, format!("bar-{ix}")))
+                    .group("split-bar")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .map(|d| {
+                        if vertical {
+                            d.h(px(8.0)).w_full().cursor_row_resize()
+                        } else {
+                            d.w(px(8.0)).h_full().cursor_col_resize()
+                        }
+                    })
+                    .child(
+                        div()
+                            .rounded_full()
+                            .bg(t.border_strong)
+                            .group_hover("split-bar", |s| s.bg(t.accent))
+                            .map(|d| {
+                                if vertical {
+                                    d.w(px(36.0)).h(px(3.0))
+                                } else {
+                                    d.w(px(3.0)).h(px(36.0))
+                                }
+                            }),
+                    )
+                    .on_click(move |event, _, cx| {
+                        if event.click_count() == 2 {
+                            let initial = initial.clone();
+                            update(&reset, cx, |s| *s = initial);
+                        }
+                    })
+                    .on_drag(BarDrag(self.id.clone(), ix), |drag, _, _, cx| {
+                        cx.new(|_| drag.clone())
+                    }),
+            );
+        }
+        let id = self.id;
+        let on_change = self.on_change;
+        whole.on_drag_move::<BarDrag>(move |e: &DragMoveEvent<BarDrag>, window, cx| {
+            let BarDrag(owner, bar) = e.drag(cx).clone();
+            if owner != id {
+                return;
+            }
+            let (at, length) = if vertical {
+                (
+                    e.event.position.y.as_f32() - e.bounds.origin.y.as_f32(),
+                    e.bounds.size.height.as_f32(),
+                )
+            } else {
+                (
+                    e.event.position.x.as_f32() - e.bounds.origin.x.as_f32(),
+                    e.bounds.size.width.as_f32(),
+                )
+            };
+            let mut next = state.read(cx).clone();
+            move_bar(&mut next, &ranges, bar, at / length.max(1.0));
+            let report = next.clone();
+            update(&state, cx, |s| *s = next);
+            if let Some(f) = &on_change {
+                f(&report, window, cx);
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------- DashboardGrid
+
+/// Tiles the user drags and resizes on a grid. This is `gpui-kit`'s grid layout wearing Glint's
+/// colours: keep a [`GridLayoutState`] in your view, give it [`GridArea`]s, and add a
+/// [`GridItem`] for each.
+///
+/// ```ignore
+/// let state = cx.new(|cx| GridLayoutState::new(cx).cols(12).default_areas(areas));
+/// dashboard_grid("home", &state, cx).item(GridItem::new("sales").child(sales_card))
+/// ```
+pub fn dashboard_grid(
+    id: impl Into<ElementId>,
+    state: &Entity<GridLayoutState>,
+    cx: &App,
+) -> GridLayout {
+    let t = cx.theme().clone();
+    let (accent, subtle, radius) = (t.accent, t.fg_subtle, t.radius);
+    let (lifted, ring) = (t.shadow_lg(), focus_ring(&t));
+    GridLayout::new(id, state)
+        .gap(px(12.0))
+        .transition(Transition::new(std::time::Duration::from_millis(220)))
+        .dragging_item(move |style| style.shadow(lifted.to_vec()))
+        .focused_item(move |style| style.shadow(ring))
+        .placeholder(move |_, _| {
+            div()
+                .size_full()
+                .rounded(px(radius))
+                .bg(accent.opacity(0.08))
+                .border_1()
+                .border_dashed()
+                .border_color(accent.opacity(0.5))
+                .into_any_element()
+        })
+        .resize_handle(move |_, _| {
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(4.0))
+                        .bottom(px(4.0))
+                        .size(px(7.0))
+                        .border_r_2()
+                        .border_b_2()
+                        .border_color(subtle),
+                )
+                .into_any_element()
+        })
 }
 
 // ---------------------------------------------------------------- Resizable

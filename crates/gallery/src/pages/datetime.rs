@@ -23,6 +23,9 @@ pub fn demos() -> Vec<Demo> {
         demo("AgendaList", "Upcoming items by day", agenda),
         demo("Countdown", "Time left", countdown),
         demo("Clock", "Analog and digital, in UTC", clock),
+        demo("Picker options", "Presets, format, weekends off, Sunday first", picker_options),
+        demo("TimeField", "12-hour with seconds, typed part by part", time_field),
+        demo("TimePicker 12-hour", "AM and PM, and a seconds wheel", time_picker_12),
     ]
 }
 
@@ -171,5 +174,73 @@ fn clock(_: &mut Window, _: &mut App) -> AnyElement {
         .gap_8()
         .child(Clock::new("dt-analog"))
         .child(Clock::new("dt-digital").digital(true))
+        .into_any_element()
+}
+
+fn picker_options(window: &mut Window, cx: &mut App) -> AnyElement {
+    let today = Date::today(0);
+    let date = keyed("opt-picked", window, cx, || None::<Date>);
+    let range = keyed("opt-span", window, cx, DateRange::default);
+    let (value, span) = (*date.read(cx), *range.read(cx));
+    let clear = date.clone();
+    let last = |days: i64| DateRange {
+        start: Some(today.add_days(1 - days)),
+        end: Some(today),
+    };
+    row()
+        .child(
+            DatePicker::new("opt-date")
+                .value(value)
+                .date_format("dd/MM/yyyy")
+                .first_weekday(6)
+                .disabled_date(|d| d.weekday() >= 5)
+                .preset("Today", today)
+                .preset("In a week", today.add_days(7))
+                .on_change(move |d, _, cx| update(&date, cx, |s| *s = Some(*d)))
+                .on_clear(move |_, cx| update(&clear, cx, |s| *s = None)),
+        )
+        .child(
+            DateRangePicker::new("opt-range")
+                .value(span)
+                .clearable()
+                .preset("Last 7 days", last(7))
+                .preset("Last 30 days", last(30))
+                .on_change(move |r, _, cx| update(&range, cx, |s| *s = *r)),
+        )
+        .child(DatePicker::new("opt-off").placeholder("Disabled").disabled(true))
+        .into_any_element()
+}
+
+fn time_field(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = keyed("tf", window, cx, || (Time::new(15, 45), 30_u32));
+    let (time, second) = *state.read(cx);
+    let (a, b) = (state.clone(), state.clone());
+    row()
+        .child(
+            TimeField::new("tf-12", time)
+                .hour12()
+                .seconds(second)
+                .on_change(move |v, _, cx| update(&a, cx, |s| s.0 = *v))
+                .on_second_change(move |v, _, cx| update(&b, cx, |s| s.1 = *v)),
+        )
+        .child(label(format!("{}:{second:02}", time.format()), cx))
+        .child(TimeField::new("tf-off", time).disabled(true))
+        .into_any_element()
+}
+
+fn time_picker_12(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = keyed("tp", window, cx, || (Time::new(21, 15), 0_u32));
+    let (time, second) = *state.read(cx);
+    let (a, b) = (state.clone(), state.clone());
+    row()
+        .child(
+            TimePicker::new("tp-12")
+                .hour12()
+                .value(time)
+                .seconds(second)
+                .on_change(move |v, _, cx| update(&a, cx, |s| s.0 = *v))
+                .on_second_change(move |v, _, cx| update(&b, cx, |s| s.1 = *v)),
+        )
+        .child(label(format!("{}:{second:02}", time.format()), cx))
         .into_any_element()
 }

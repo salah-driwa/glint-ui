@@ -6,9 +6,10 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnimationExt as _, Div, DragMoveEvent, Empty, Global, MouseDownEvent, MouseUpEvent, Render, ScrollHandle,
-    SpringConfig, Subscription, WeakEntity,
+    AnimationExt as _, Div, DragMoveEvent, Empty, Focusable as _, Global, HighlightStyle, MouseDownEvent,
+    MouseUpEvent, Render, ScrollHandle, SpringConfig, StyledText, Subscription, WeakEntity,
 };
+use gpui_kit::base::FocusTrapElement as _;
 use web_time::Instant;
 
 use crate::components::button::{Button, ButtonVariant, Size};
@@ -87,6 +88,55 @@ pub(crate) fn is_top(layer: &Entity<Layer>, cx: &App) -> bool {
     cx.try_global::<Layers>()
         .and_then(|l| l.0.iter().rev().find_map(|w| w.upgrade()))
         .is_some_and(|top| top.entity_id() == layer.entity_id())
+}
+
+struct Trap {
+    handle: FocusHandle,
+    previous: Option<FocusHandle>,
+    open: bool,
+}
+
+/// Keeps the keyboard inside a modal overlay: when it opens, focus moves to `initial` (or the
+/// panel itself); when it closes, focus goes back where it was. Call on every render and wrap
+/// the panel in `focus_trap` with the handle returned.
+fn trap(
+    id: ElementId,
+    open: bool,
+    initial: Option<&FocusHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) -> FocusHandle {
+    let state = window.use_keyed_state(id, cx, |_, cx| Trap {
+        handle: cx.focus_handle(),
+        previous: None,
+        open: false,
+    });
+    let (handle, was_open) = {
+        let s = state.read(cx);
+        (s.handle.clone(), s.open)
+    };
+    if open && !was_open {
+        let previous = window.focused(cx);
+        state.update(cx, |s, _| {
+            s.open = true;
+            s.previous = previous;
+        });
+        let target = initial.unwrap_or(&handle).clone();
+        window.defer(cx, move |window, cx| target.focus(window, cx));
+    } else if !open && was_open {
+        let previous = state.update(cx, |s, _| {
+            s.open = false;
+            s.previous.take()
+        });
+        // Leave focus alone when something else has already taken it.
+        if handle.contains_focused(window, cx) || window.focused(cx).is_none() {
+            match previous {
+                Some(previous) => previous.focus(window, cx),
+                None => window.blur(cx),
+            }
+        }
+    }
+    handle
 }
 
 fn noop() -> Handler {
@@ -407,6 +457,8 @@ pub struct Dialog {
     motion: Option<Motion>,
     radius: Option<f32>,
     close_button: bool,
+    on_escape: bool,
+    on_backdrop: bool,
 }
 
 impl Dialog {
@@ -423,7 +475,30 @@ impl Dialog {
             motion: None,
             radius: None,
             close_button: true,
+            on_escape: true,
+            on_backdrop: true,
         }
+    }
+
+    /// Whether Escape closes the dialog. On by default.
+    pub fn close_on_escape(mut self, close: bool) -> Self {
+        self.on_escape = close;
+        self
+    }
+
+    /// Whether a click on the dimmed page closes the dialog. On by default.
+    pub fn close_on_backdrop(mut self, close: bool) -> Self {
+        self.on_backdrop = close;
+        self
+    }
+
+    /// `false` leaves only the dialog's own buttons as the way out: Escape and outside clicks
+    /// do nothing, and there is no close button.
+    pub fn dismissible(mut self, dismissible: bool) -> Self {
+        self.on_escape = dismissible;
+        self.on_backdrop = dismissible;
+        self.close_button = dismissible;
+        self
     }
 
     /// Entrance and speed; its `stagger_ms` spaces out the parts, 0 brings them together.
@@ -483,13 +558,10 @@ impl ParentElement for Dialog {
 impl RenderOnce for Dialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let close: Handler = self.on_close.unwrap_or_else(noop);
-        let top = layer(
-            sub_id(&self.id, "layer"),
-            self.open,
-            escape(close.clone()),
-            window,
-            cx,
-        );
+        // A dialog that ignores Escape still keeps it from the layers underneath.
+        let keys = escape(if self.on_escape { close.clone() } else { noop() });
+        let top = layer(sub_id(&self.id, "layer"), self.open, keys, window, cx);
+        let focus = trap(sub_id(&self.id, "focus"), self.open, None, window, cx);
         let exit = leave_time(self.motion);
         let Some(phase) = presence(sub_id(&self.id, "presence"), self.open, exit, window, cx) else {
             return nothing();
@@ -547,7 +619,8 @@ impl RenderOnce for Dialog {
             .rounded(px(self.radius.unwrap_or(t.radius + 4.0)))
             .child(part(&self.id, how, 0, count, head))
             .child(body)
-            .children(footer);
+            .children(footer)
+            .focus_trap(sub_id(&self.id, "trap"), &focus);
         let panel = panel_in(
             sub_id(&self.id, "panel"),
             phase,
@@ -557,7 +630,115 @@ impl RenderOnce for Dialog {
             panel,
         );
         let inside = stage().child(panel).into_any_element();
-        modal(&self.id, phase, top, Some(close), inside, window, cx)
+        let dismiss = self.on_backdrop.then_some(close);
+        modal(&self.id, phase, top, dismiss, inside, window, cx)
+    }
+}
+
+type BuildDialog = Rc<dyn Fn(Dialog, &mut Window, &mut App) -> Dialog>;
+
+struct DialogEntry {
+    key: SharedString,
+    build: BuildDialog,
+    open: bool,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Dialogs(Vec<DialogEntry>);
+
+impl Global for Dialogs {}
+
+/// Open a dialog from code; a [`DialogHost`] somewhere in the window draws it. `build` fills in
+/// the dialog and runs on every frame. Opening an id that is already open replaces it.
+///
+/// `open_dialog("saved", cx, |dialog, _, _| dialog.title("Saved"))`
+pub fn open_dialog(
+    key: impl Into<SharedString>,
+    cx: &mut App,
+    build: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
+) {
+    let key = key.into();
+    let build: BuildDialog = Rc::new(build);
+    let dialogs = &mut cx.default_global::<Dialogs>().0;
+    match dialogs.iter_mut().find(|d| d.key == key) {
+        Some(entry) => {
+            entry.build = build;
+            entry.open = true;
+            entry.generation += 1;
+        }
+        None => dialogs.push(DialogEntry {
+            key,
+            build,
+            open: true,
+            generation: 0,
+        }),
+    }
+    cx.refresh_windows();
+}
+
+/// Close a dialog that [`open_dialog`] opened.
+pub fn close_dialog(key: &str, window: &mut Window, cx: &mut App) {
+    let dialogs = &mut cx.default_global::<Dialogs>().0;
+    let Some(entry) = dialogs.iter_mut().find(|d| d.key.as_ref() == key && d.open) else {
+        return;
+    };
+    entry.open = false;
+    entry.generation += 1;
+    let (key, generation) = (entry.key.clone(), entry.generation);
+    cx.refresh_windows();
+    window
+        .spawn(cx, async move |cx| {
+            // Long enough for the dialog to leave.
+            cx.background_executor().timer(EXIT * 3).await;
+            cx.update(|_, cx| {
+                cx.default_global::<Dialogs>()
+                    .0
+                    .retain(|d| d.key != key || d.generation != generation);
+                cx.refresh_windows();
+            })
+            .ok();
+        })
+        .detach();
+}
+
+/// Draws the dialogs opened with [`open_dialog`]. Put one in the window.
+#[derive(IntoElement)]
+pub struct DialogHost {
+    id: ElementId,
+}
+
+impl DialogHost {
+    /// One host per window.
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        DialogHost { id: id.into() }
+    }
+}
+
+impl RenderOnce for DialogHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let entries: Vec<(SharedString, BuildDialog, bool)> = cx
+            .try_global::<Dialogs>()
+            .map(|d| {
+                d.0.iter()
+                    .map(|e| (e.key.clone(), e.build.clone(), e.open))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut host = div().absolute();
+        for (key, build, open) in entries {
+            let dialog = Dialog::new(sub_id(&self.id, &key));
+            let mut dialog = build(dialog, window, cx).open(open);
+            let also = dialog.on_close.take();
+            let dialog = dialog.on_close(move |window, cx| {
+                close_dialog(&key, window, cx);
+                if let Some(also) = &also {
+                    also(window, cx);
+                }
+            });
+            host = host.child(dialog);
+        }
+        host
     }
 }
 
@@ -573,6 +754,14 @@ pub struct AlertDialog {
     tone: Tone,
     on_confirm: Option<Handler>,
     on_cancel: Option<Handler>,
+    single: bool,
+    children: Vec<AnyElement>,
+}
+
+impl ParentElement for AlertDialog {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
 }
 
 impl AlertDialog {
@@ -587,7 +776,16 @@ impl AlertDialog {
             tone: Tone::Accent,
             on_confirm: None,
             on_cancel: None,
+            single: false,
+            children: Vec::new(),
         }
+    }
+
+    /// Only the confirm button, for something to acknowledge. Escape presses it too unless
+    /// `on_cancel` is set.
+    pub fn single(mut self) -> Self {
+        self.single = true;
+        self
     }
 
     pub fn open(mut self, open: bool) -> Self {
@@ -634,12 +832,39 @@ impl AlertDialog {
 
 impl RenderOnce for AlertDialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let cancel: Handler = self.on_cancel.unwrap_or_else(noop);
         let confirm: Handler = self.on_confirm.unwrap_or_else(noop);
-        let top = layer(
-            sub_id(&self.id, "layer"),
+        let cancel: Handler = self.on_cancel.unwrap_or_else(|| {
+            if self.single { confirm.clone() } else { noop() }
+        });
+        let confirm_focus = window
+            .use_keyed_state(sub_id(&self.id, "confirm-focus"), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let cancel_focus = window
+            .use_keyed_state(sub_id(&self.id, "cancel-focus"), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let keys: KeyHandler = {
+            let (cancel, confirm) = (cancel.clone(), confirm.clone());
+            let (yes, no) = (confirm_focus.clone(), cancel_focus.clone());
+            Rc::new(move |key, window, cx| match key {
+                "escape" => {
+                    cancel(window, cx);
+                    true
+                }
+                // A focused button answers Enter by itself; from anywhere else it confirms.
+                "enter" if !yes.is_focused(window) && !no.is_focused(window) => {
+                    confirm(window, cx);
+                    true
+                }
+                _ => false,
+            })
+        };
+        let top = layer(sub_id(&self.id, "layer"), self.open, keys, window, cx);
+        let focus = trap(
+            sub_id(&self.id, "focus"),
             self.open,
-            escape(cancel.clone()),
+            Some(&confirm_focus),
             window,
             cx,
         );
@@ -676,25 +901,31 @@ impl RenderOnce for AlertDialog {
                     )
                     .child(title_block(&t, Some(self.title), self.description)),
             )
+            .children(self.children)
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(
-                        Button::new(sub_id(&self.id, "cancel"))
-                            .label(self.cancel_label)
-                            .variant(ButtonVariant::Outline)
-                            .tone(Tone::Neutral)
-                            .on_click(move |_, window, cx| cancel(window, cx)),
-                    )
+                    .when(!self.single, |d| {
+                        d.child(
+                            Button::new(sub_id(&self.id, "cancel"))
+                                .label(self.cancel_label)
+                                .variant(ButtonVariant::Outline)
+                                .tone(Tone::Neutral)
+                                .track_focus(&cancel_focus)
+                                .on_click(move |_, window, cx| cancel(window, cx)),
+                        )
+                    })
                     .child(
                         Button::new(sub_id(&self.id, "confirm"))
                             .label(self.confirm_label)
                             .tone(self.tone)
+                            .track_focus(&confirm_focus)
                             .on_click(move |_, window, cx| confirm(window, cx)),
                     ),
-            );
+            )
+            .focus_trap(sub_id(&self.id, "trap"), &focus);
         let inside = stage()
             .child(reveal(sub_id(&self.id, "panel"), phase, (0.0, 24.0), panel))
             .into_any_element();
@@ -728,6 +959,8 @@ pub struct Drawer {
     on_close: Option<Handler>,
     motion: Option<Motion>,
     close_button: bool,
+    footer: Vec<AnyElement>,
+    overlay: bool,
 }
 
 impl Drawer {
@@ -743,7 +976,22 @@ impl Drawer {
             on_close: None,
             motion: None,
             close_button: true,
+            footer: Vec::new(),
+            overlay: true,
         }
+    }
+
+    /// Add an action to the row that stays at the bottom.
+    pub fn footer(mut self, action: impl IntoElement) -> Self {
+        self.footer.push(action.into_any_element());
+        self
+    }
+
+    /// `false` leaves the page undimmed and usable beside the drawer; it then closes only by
+    /// Escape or its close button.
+    pub fn overlay(mut self, overlay: bool) -> Self {
+        self.overlay = overlay;
+        self
     }
 
     /// Entrance and speed. The slides come in from the drawer's own edge.
@@ -801,6 +1049,13 @@ impl RenderOnce for Drawer {
             sub_id(&self.id, "layer"),
             self.open,
             escape(close.clone()),
+            window,
+            cx,
+        );
+        let focus = trap(
+            sub_id(&self.id, "focus"),
+            self.open && self.overlay,
+            None,
             window,
             cx,
         );
@@ -864,7 +1119,11 @@ impl RenderOnce for Drawer {
                             .children(children),
                     )
                     .child(Scrollbar::new(sub_id(&self.id, "scrollbar"), &scroll)),
-            );
+            )
+            .when(!self.footer.is_empty(), |d| {
+                d.child(div().flex().flex_none().justify_end().gap(px(8.0)).children(self.footer))
+            })
+            .focus_trap(sub_id(&self.id, "trap"), &focus);
         let target = if phase == Phase::Entering { 1.0 } else { 0.0 };
         // Where the panel starts: how far past its edge, then how it moves and fades.
         let entrance = self.motion.map(|how| how.entrance);
@@ -908,7 +1167,18 @@ impl RenderOnce for Drawer {
             .size_full()
             .child(panel)
             .into_any_element();
-        modal(&self.id, phase, top, Some(close), inside, window, cx)
+        if self.overlay {
+            modal(&self.id, phase, top, Some(close), inside, window, cx)
+        } else {
+            let view = window.viewport_size();
+            deferred(
+                anchored().position(point(px(0.0), px(0.0))).child(
+                    div().relative().w(view.width).h(view.height).child(inside),
+                ),
+            )
+            .with_priority(MODAL)
+            .into_any_element()
+        }
     }
 }
 
@@ -996,6 +1266,7 @@ impl RenderOnce for BottomSheet {
             cx,
         );
         let state = keyed(sub_id(&self.id, "drag"), window, cx, SheetState::default);
+        let focus = trap(sub_id(&self.id, "focus"), self.open, None, window, cx);
         if state.read(cx).was_open != self.open {
             let open = self.open;
             state.update(cx, |s, _| {
@@ -1081,7 +1352,8 @@ impl RenderOnce for BottomSheet {
                     .gap(px(10.0))
                     .overflow_y_scroll()
                     .children(self.children),
-            );
+            )
+            .focus_trap(sub_id(&self.id, "trap"), &focus);
 
         let target = if phase == Phase::Entering { 1.0 } else { 0.0 };
         let dragged = div()
@@ -1139,6 +1411,8 @@ pub struct Popover {
     motion: Option<Motion>,
     radius: Option<f32>,
     padding: f32,
+    open: Option<bool>,
+    on_open_change: Option<ValueHandler<bool>>,
 }
 
 impl Popover {
@@ -1152,7 +1426,21 @@ impl Popover {
             motion: None,
             radius: None,
             padding: 14.0,
+            open: None,
+            on_open_change: None,
         }
+    }
+
+    /// Control whether it is open. Without this the popover keeps track itself.
+    pub fn open(mut self, open: bool) -> Self {
+        self.open = Some(open);
+        self
+    }
+
+    /// Told when the popover wants to open or close.
+    pub fn on_open_change(mut self, f: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_open_change = Some(Rc::new(f));
+        self
     }
 
     pub fn trigger(mut self, trigger: impl IntoElement) -> Self {
@@ -1195,11 +1483,23 @@ impl Popover {
 impl RenderOnce for Popover {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let open_state = keyed(sub_id(&self.id, "open"), window, cx, || false);
-        let open = *open_state.read(cx);
+        let controlled = self.open;
+        let open = controlled.unwrap_or_else(|| *open_state.read(cx));
         let bounds = trigger_bounds(sub_id(&self.id, "bounds"), window, cx);
+        let set: Rc<dyn Fn(bool, &mut Window, &mut App)> = {
+            let on_change = self.on_open_change.clone();
+            Rc::new(move |to, window, cx| {
+                if controlled.is_none() {
+                    update(&open_state, cx, |o| *o = to);
+                }
+                if let Some(f) = &on_change {
+                    f(&to, window, cx);
+                }
+            })
+        };
         let close: Handler = {
-            let open_state = open_state.clone();
-            Rc::new(move |_, cx| update(&open_state, cx, |o| *o = false))
+            let set = set.clone();
+            Rc::new(move |window, cx| set(false, window, cx))
         };
         let top = layer(sub_id(&self.id, "layer"), open, escape(close.clone()), window, cx);
         let phase = presence(
@@ -1250,14 +1550,26 @@ impl RenderOnce for Popover {
             .flex()
             .flex_none()
             .child(measure(&bounds))
-            .child(
+            .child({
+                let toggle = set.clone();
                 div()
                     .id(sub_id(&self.id, "trigger"))
                     .children(self.trigger)
-                    .on_click(move |_, _, cx| update(&open_state, cx, |o| *o = !*o)),
-            )
+                    // Enter or Space on a focused trigger.
+                    .on_key_down(move |e, window, cx| {
+                        if activates(e) {
+                            toggle(!open, window, cx);
+                        }
+                    })
+                    .on_click(move |_, window, cx| set(!open, window, cx))
+            })
             .children(popup)
     }
+}
+
+/// Enter or Space without modifiers.
+fn activates(e: &gpui::KeyDownEvent) -> bool {
+    matches!(e.keystroke.key.as_str(), "enter" | "space") && !e.keystroke.modifiers.modified()
 }
 
 /// A small "are you sure?" popover next to the button that asks for it.
@@ -1451,6 +1763,7 @@ pub struct Tooltip {
     shortcut: Option<SharedString>,
     placement: Placement,
     children: Vec<AnyElement>,
+    delays: (u64, u64),
 }
 
 impl Tooltip {
@@ -1461,7 +1774,15 @@ impl Tooltip {
             shortcut: None,
             placement: Placement::Top,
             children: Vec::new(),
+            delays: (350, 60),
         }
+    }
+
+    /// How long the pointer rests before it shows, and how long it lingers after, in
+    /// milliseconds.
+    pub fn delay(mut self, open_ms: u64, close_ms: u64) -> Self {
+        self.delays = (open_ms, close_ms);
+        self
     }
 
     pub fn shortcut(mut self, keys: impl Into<SharedString>) -> Self {
@@ -1488,6 +1809,7 @@ impl RenderOnce for Tooltip {
         let open = state.read(cx).open;
         let phase = presence(sub_id(&self.id, "presence"), open, EXIT, window, cx);
         let t = cx.theme().clone();
+        let delays = self.delays;
         let popup = phase.map(|phase| {
             let bubble = div()
                 .flex()
@@ -1524,7 +1846,7 @@ impl RenderOnce for Tooltip {
                     .id(sub_id(&self.id, "trigger"))
                     .children(self.children)
                     .on_hover(move |inside, window, cx| {
-                        hover_intent(&state, false, *inside, (350, 60), window, cx)
+                        hover_intent(&state, false, *inside, delays, window, cx)
                     }),
             )
             .children(popup)
@@ -1539,6 +1861,7 @@ pub struct HoverCard {
     placement: Placement,
     width: f32,
     children: Vec<AnyElement>,
+    delays: (u64, u64),
 }
 
 impl HoverCard {
@@ -1549,7 +1872,15 @@ impl HoverCard {
             placement: Placement::Bottom,
             width: 280.0,
             children: Vec::new(),
+            delays: (300, 160),
         }
+    }
+
+    /// How long the pointer rests before it opens, and how long it lingers after, in
+    /// milliseconds.
+    pub fn delay(mut self, open_ms: u64, close_ms: u64) -> Self {
+        self.delays = (open_ms, close_ms);
+        self
     }
 
     pub fn trigger(mut self, trigger: impl IntoElement) -> Self {
@@ -1581,6 +1912,7 @@ impl RenderOnce for HoverCard {
         let open = state.read(cx).open;
         let phase = presence(sub_id(&self.id, "presence"), open, EXIT, window, cx);
         let t = cx.theme().clone();
+        let delays = self.delays;
         let popup = phase.map(|phase| {
             let on_card = state.clone();
             let card = surface(&t)
@@ -1589,7 +1921,7 @@ impl RenderOnce for HoverCard {
                 .p(px(14.0))
                 .children(self.children)
                 .on_hover(move |inside, window, cx| {
-                    hover_intent(&on_card, true, *inside, (300, 160), window, cx)
+                    hover_intent(&on_card, true, *inside, delays, window, cx)
                 });
             let (own, on, offset, from) = self.placement.geometry();
             attach(
@@ -1611,7 +1943,7 @@ impl RenderOnce for HoverCard {
                     .id(sub_id(&self.id, "trigger"))
                     .children(self.trigger)
                     .on_hover(move |inside, window, cx| {
-                        hover_intent(&state, false, *inside, (300, 160), window, cx)
+                        hover_intent(&state, false, *inside, delays, window, cx)
                     }),
             )
             .children(popup)
@@ -2144,12 +2476,19 @@ impl RenderOnce for DropdownMenu {
             .flex()
             .flex_none()
             .child(measure(&bounds))
-            .child(
+            .child({
+                let by_key = open_state.clone();
                 div()
                     .id(sub_id(&self.id, "trigger"))
                     .children(self.trigger)
-                    .on_click(move |_, _, cx| update(&open_state, cx, |o| *o = !*o)),
-            )
+                    // Enter or Space on a focused trigger; an open menu takes its own keys.
+                    .on_key_down(move |e, _, cx| {
+                        if activates(e) {
+                            update(&by_key, cx, |o| *o = true);
+                        }
+                    })
+                    .on_click(move |_, _, cx| update(&open_state, cx, |o| *o = !*o))
+            })
             .children(popup)
     }
 }
@@ -2235,6 +2574,8 @@ pub struct Command {
     icon: Option<SharedString>,
     shortcut: Option<SharedString>,
     on_run: Option<Handler>,
+    keywords: Vec<SharedString>,
+    disabled: bool,
 }
 
 impl Command {
@@ -2245,7 +2586,21 @@ impl Command {
             icon: None,
             shortcut: None,
             on_run: None,
+            keywords: Vec::new(),
+            disabled: false,
         }
+    }
+
+    /// Extra words the command is found by, not shown.
+    pub fn keywords<S: Into<SharedString>>(mut self, words: impl IntoIterator<Item = S>) -> Self {
+        self.keywords.extend(words.into_iter().map(Into::into));
+        self
+    }
+
+    /// Shown greyed out; it cannot be chosen or run.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// Commands of one group should be next to each other.
@@ -2271,7 +2626,12 @@ impl Command {
 
     /// Every typed word must appear, in any order.
     fn matches(&self, query: &str) -> bool {
-        let text = format!("{} {}", self.group.as_deref().unwrap_or(""), self.label).to_lowercase();
+        let mut text = format!("{} {}", self.group.as_deref().unwrap_or(""), self.label);
+        for word in &self.keywords {
+            text.push(' ');
+            text.push_str(word);
+        }
+        let text = text.to_lowercase();
         query
             .to_lowercase()
             .split_whitespace()
@@ -2284,6 +2644,50 @@ struct PaletteState {
     was_open: bool,
     selected: usize,
     query: SharedString,
+    /// The keys of an inline palette, which stays out of the overlay stack.
+    keys: Option<KeyHandler>,
+    subscription: Option<Subscription>,
+}
+
+/// The byte ranges of `label` that the typed words match, in order and not overlapping.
+fn match_ranges(label: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let chars: Vec<(usize, char)> = label.char_indices().map(|(at, c)| (at, fold(c))).collect();
+    let end_of = |i: usize| chars.get(i).map_or(label.len(), |&(at, _)| at);
+    let mut found: Vec<std::ops::Range<usize>> = Vec::new();
+    for word in query.split_whitespace() {
+        let word: Vec<char> = word.chars().map(fold).collect();
+        let at = (0..chars.len()).find(|&i| {
+            word.iter()
+                .enumerate()
+                .all(|(n, &w)| chars.get(i + n).is_some_and(|&(_, c)| c == w))
+        });
+        if let Some(i) = at {
+            found.push(end_of(i)..end_of(i + word.len()));
+        }
+    }
+    found.sort_by_key(|r| r.start);
+    let mut joined: Vec<std::ops::Range<usize>> = Vec::new();
+    for range in found {
+        match joined.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => joined.push(range),
+        }
+    }
+    joined
+}
+
+/// The next command that can be chosen, `step` places round from `from`.
+fn next_enabled(enabled: &[bool], from: usize, step: usize) -> usize {
+    let count = enabled.len();
+    let mut at = from;
+    for _ in 0..count {
+        at = (at + step) % count;
+        if enabled[at] {
+            return at;
+        }
+    }
+    from
 }
 
 /// Search and run anything from the keyboard.
@@ -2294,6 +2698,11 @@ pub struct CommandPalette {
     placeholder: SharedString,
     commands: Vec<Command>,
     on_close: Option<Handler>,
+    inline: bool,
+    loading: bool,
+    filter: bool,
+    empty_text: SharedString,
+    on_query: Option<ValueHandler<SharedString>>,
 }
 
 impl CommandPalette {
@@ -2304,7 +2713,46 @@ impl CommandPalette {
             placeholder: "Type a command...".into(),
             commands: Vec::new(),
             on_close: None,
+            inline: false,
+            loading: false,
+            filter: true,
+            empty_text: "Nothing matches".into(),
+            on_query: None,
         }
+    }
+
+    /// Draw it in the page, always shown, instead of over it. Its keys work while its search
+    /// field has the keyboard.
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
+        self
+    }
+
+    /// Show that results are on their way.
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
+    /// `false` lists the commands as given, when your own search already chose them.
+    pub fn filter(mut self, filter: bool) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// What is said when there is nothing to list.
+    pub fn empty_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.empty_text = text.into();
+        self
+    }
+
+    /// Told whenever the typed text changes, to fetch results.
+    pub fn on_query(
+        mut self,
+        f: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_query = Some(Rc::new(f));
+        self
     }
 
     pub fn open(mut self, open: bool) -> Self {
@@ -2330,14 +2778,24 @@ impl CommandPalette {
 
 impl RenderOnce for CommandPalette {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let inline = self.inline;
+        let open_now = self.open || inline;
+        let has_close = self.on_close.is_some();
         let close: Handler = self.on_close.unwrap_or_else(noop);
         let state = keyed(sub_id(&self.id, "state"), window, cx, PaletteState::default);
+        let focus = trap(
+            sub_id(&self.id, "focus"),
+            self.open && !inline,
+            None,
+            window,
+            cx,
+        );
         let input = text_state(sub_id(&self.id, "input"), self.placeholder, window, cx);
         let scroll = keyed(sub_id(&self.id, "scroll"), window, cx, ScrollHandle::new)
             .read(cx)
             .clone();
 
-        if state.read(cx).was_open != self.open {
+        if !inline && state.read(cx).was_open != self.open {
             let open = self.open;
             state.update(cx, |s, _| {
                 s.was_open = open;
@@ -2359,14 +2817,33 @@ impl RenderOnce for CommandPalette {
         let query = input.read(cx).value();
         if state.read(cx).query != query {
             let query = query.clone();
+            let report = query.clone();
             state.update(cx, |s, _| {
-                s.query = query;
+                s.query = report;
                 s.selected = 0;
             });
+            if let Some(on_query) = self.on_query.clone() {
+                let report = query.clone();
+                window.defer(cx, move |window, cx| on_query(&report, window, cx));
+            }
         }
 
-        let found: Rc<Vec<Command>> =
-            Rc::new(self.commands.into_iter().filter(|c| c.matches(&query)).collect());
+        let filter = self.filter;
+        let found: Rc<Vec<Command>> = Rc::new(
+            self.commands
+                .into_iter()
+                .filter(|c| !filter || c.matches(&query))
+                .collect(),
+        );
+        let enabled: Vec<bool> = found.iter().map(|c| !c.disabled).collect();
+        // Never rest on a disabled command.
+        let mut chosen = state.read(cx).selected.min(found.len().saturating_sub(1));
+        if enabled.get(chosen) == Some(&false) {
+            chosen = next_enabled(&enabled, chosen, 1);
+        }
+        if chosen != state.read(cx).selected {
+            state.update(cx, |s, _| s.selected = chosen);
+        }
         // Which child of the list each command is, counting the group headings.
         let mut children_of = Vec::with_capacity(found.len());
         let (mut child, mut last_group) = (0usize, None);
@@ -2382,7 +2859,7 @@ impl RenderOnce for CommandPalette {
         let run: Rc<dyn Fn(usize, &mut Window, &mut App)> = {
             let (found, close) = (found.clone(), close.clone());
             Rc::new(move |ix, window, cx| {
-                if let Some(command) = found.get(ix) {
+                if let Some(command) = found.get(ix).filter(|c| !c.disabled) {
                     close(window, cx);
                     if let Some(on_run) = &command.on_run {
                         on_run(window, cx);
@@ -2396,11 +2873,11 @@ impl RenderOnce for CommandPalette {
             Rc::new(move |key, window, cx| {
                 let selected = state.read(cx).selected;
                 match key {
-                    "escape" => close(window, cx),
+                    "escape" if has_close || !inline => close(window, cx),
                     "enter" => run(selected, window, cx),
                     "up" | "down" if count > 0 => {
                         let delta = if key == "up" { count - 1 } else { 1 };
-                        let next = (selected + delta) % count;
+                        let next = next_enabled(&enabled, selected, delta);
                         if let Some(&child) = children_of.get(next) {
                             scroll.scroll_to_item(child);
                         }
@@ -2411,9 +2888,39 @@ impl RenderOnce for CommandPalette {
                 true
             })
         };
-        let top = layer(sub_id(&self.id, "layer"), self.open, keys, window, cx);
-        let Some(phase) = presence(sub_id(&self.id, "presence"), self.open, EXIT, window, cx) else {
-            return nothing();
+        let top = if inline {
+            state.update(cx, |s, _| s.keys = Some(keys));
+            if state.read(cx).subscription.is_none() {
+                let (weak, field) = (state.downgrade(), input.downgrade());
+                let subscription = cx.intercept_keystrokes(move |event, window, cx| {
+                    let (Some(state), Some(field)) = (weak.upgrade(), field.upgrade()) else {
+                        return;
+                    };
+                    if !field.read(cx).focus_handle(cx).is_focused(window) {
+                        return;
+                    }
+                    let Some(keys) = state.read(cx).keys.clone() else {
+                        return;
+                    };
+                    if keys(event.keystroke.key.as_str(), window, cx) {
+                        cx.stop_propagation();
+                    }
+                });
+                state.update(cx, |s, _| s.subscription = Some(subscription));
+            }
+            None
+        } else {
+            Some(layer(sub_id(&self.id, "layer"), self.open, keys, window, cx))
+        };
+        let phase = if inline {
+            Phase::Entering
+        } else {
+            let Some(phase) =
+                presence(sub_id(&self.id, "presence"), open_now, EXIT, window, cx)
+            else {
+                return nothing();
+            };
+            phase
         };
 
         let t = cx.theme().clone();
@@ -2444,8 +2951,20 @@ impl RenderOnce for CommandPalette {
                 );
             }
             last_group = command.group.clone();
-            let on = ix == selected;
+            let off = command.disabled;
+            let on = ix == selected && !off;
             let ink = if on { t.fg } else { t.fg_muted };
+            let marks = match_ranges(&command.label, &query).into_iter().map(|range| {
+                (
+                    range,
+                    HighlightStyle {
+                        color: Some(t.accent),
+                        font_weight: Some(FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                )
+            });
+            let label = StyledText::new(command.label.clone()).with_highlights(marks);
             let (run, state) = (run.clone(), state.clone());
             list = list.child(
                 div()
@@ -2457,38 +2976,58 @@ impl RenderOnce for CommandPalette {
                     .items_center()
                     .gap(px(10.0))
                     .rounded(px(8.0))
-                    .cursor_pointer()
+                    .when(!off, |d| d.cursor_pointer())
+                    .when(off, |d| d.opacity(0.4))
                     .text_color(ink)
                     .when(on, |d| d.bg(t.soft(Tone::Accent)))
                     .when_some(command.icon.clone(), |d, name| {
                         d.child(Icon::new(name).size(16.0).color(ink))
                     })
-                    .child(div().flex_1().child(command.label.clone()))
+                    .child(div().flex_1().child(label))
                     .when_some(command.shortcut.clone(), |d, keys| {
                         d.child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(keys))
                     })
                     .on_hover(move |over, _, cx| {
-                        if *over {
+                        if *over && !off {
                             update(&state, cx, |s| s.selected = ix);
                         }
                     })
                     .on_click(move |_, window, cx| run(ix, window, cx)),
             );
         }
-        if found.is_empty() {
+        if self.loading {
+            list = list.child(
+                div()
+                    .flex_none()
+                    .py(px(12.0))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_color(t.fg_subtle)
+                    .child(Icon::new("loader-circle").size(14.0).color(t.fg_subtle).spin())
+                    .child("Searching..."),
+            );
+        } else if found.is_empty() {
             list = list.child(
                 div()
                     .py(px(24.0))
                     .flex()
                     .justify_center()
                     .text_color(t.fg_subtle)
-                    .child("Nothing matches"),
+                    .child(self.empty_text),
             );
         }
 
         let panel = surface(&t)
             .occlude()
-            .w(px(560.0))
+            .map(|d| {
+                if inline {
+                    d.w_full().shadow(t.shadow_sm())
+                } else {
+                    d.w(px(560.0))
+                }
+            })
             .rounded(px(t.radius + 4.0))
             .flex()
             .flex_col()
@@ -2509,6 +3048,10 @@ impl RenderOnce for CommandPalette {
                     ),
             )
             .child(list);
+        let Some(top) = top else {
+            return panel.into_any_element();
+        };
+        let panel = panel.focus_trap(sub_id(&self.id, "trap"), &focus);
         let inside = stage()
             .justify_start()
             .flex_col()
@@ -2532,6 +3075,9 @@ pub struct Toast {
     icon: Option<SharedString>,
     action: Option<(SharedString, Handler)>,
     duration: Duration,
+    key_name: Option<SharedString>,
+    persistent: bool,
+    on_click: Option<Handler>,
 }
 
 impl Toast {
@@ -2543,7 +3089,28 @@ impl Toast {
             icon: None,
             action: None,
             duration: Duration::from_millis(4000),
+            key_name: None,
+            persistent: false,
+            on_click: None,
         }
+    }
+
+    /// A name to find this toast by. Showing another with the same id changes it in place.
+    pub fn id(mut self, id: impl Into<SharedString>) -> Self {
+        self.key_name = Some(id.into());
+        self
+    }
+
+    /// Stays until it is closed.
+    pub fn persistent(mut self) -> Self {
+        self.persistent = true;
+        self
+    }
+
+    /// Run when the toast itself is clicked; it then leaves.
+    pub fn on_click(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(f));
+        self
     }
 
     pub fn description(mut self, text: impl Into<SharedString>) -> Self {
@@ -2580,6 +3147,8 @@ struct ToastEntry {
     key: usize,
     toast: Toast,
     leaving: bool,
+    /// Counts updates, so an old timer does not close a changed toast.
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -2593,18 +3162,37 @@ struct Toasts {
 
 impl Global for Toasts {}
 
-/// Queue a toast; a [`ToastStack`] somewhere in the window draws it.
+/// Queue a toast; a [`ToastStack`] somewhere in the window draws it. A toast with the `id` of
+/// one already showing replaces it and starts its time again.
 pub fn toast(toast: Toast, window: &mut Window, cx: &mut App) {
-    let duration = toast.duration;
+    let duration = (!toast.persistent).then_some(toast.duration);
     let toasts = cx.default_global::<Toasts>();
-    toasts.next += 1;
-    let key = toasts.next;
-    toasts.list.push(ToastEntry {
-        key,
-        toast,
-        leaving: false,
+    let same = toast.key_name.as_ref().and_then(|name| {
+        toasts
+            .list
+            .iter_mut()
+            .find(|e| !e.leaving && e.toast.key_name.as_ref() == Some(name))
     });
+    let (key, generation) = match same {
+        Some(entry) => {
+            entry.toast = toast;
+            entry.generation += 1;
+            (entry.key, entry.generation)
+        }
+        None => {
+            toasts.next += 1;
+            let key = toasts.next;
+            toasts.list.push(ToastEntry {
+                key,
+                toast,
+                leaving: false,
+                generation: 0,
+            });
+            (key, 0)
+        }
+    };
     cx.refresh_windows();
+    let Some(duration) = duration else { return };
     window
         .spawn(cx, async move |cx| {
             // Wait again while the pointer rests on the stack.
@@ -2617,12 +3205,52 @@ pub fn toast(toast: Toast, window: &mut Window, cx: &mut App) {
                     Err(_) => return,
                 }
             }
-            cx.update(|window, cx| dismiss_toast(key, window, cx)).ok();
+            cx.update(|window, cx| {
+                let current = cx
+                    .default_global::<Toasts>()
+                    .list
+                    .iter()
+                    .any(|e| e.key == key && e.generation == generation);
+                if current {
+                    dismiss_key(key, window, cx);
+                }
+            })
+            .ok();
         })
         .detach();
 }
 
-fn dismiss_toast(key: usize, window: &mut Window, cx: &mut App) {
+/// Whether a toast with this id is showing.
+pub fn toast_showing(id: &str, cx: &App) -> bool {
+    cx.try_global::<Toasts>().is_some_and(|t| {
+        t.list
+            .iter()
+            .any(|e| !e.leaving && e.toast.key_name.as_deref() == Some(id))
+    })
+}
+
+/// Close the toast with this id, if it is showing.
+pub fn dismiss_toast(id: &str, window: &mut Window, cx: &mut App) {
+    let key = cx
+        .default_global::<Toasts>()
+        .list
+        .iter()
+        .find(|e| !e.leaving && e.toast.key_name.as_deref() == Some(id))
+        .map(|e| e.key);
+    if let Some(key) = key {
+        dismiss_key(key, window, cx);
+    }
+}
+
+/// Close every toast.
+pub fn clear_toasts(window: &mut Window, cx: &mut App) {
+    let keys: Vec<usize> = cx.default_global::<Toasts>().list.iter().map(|e| e.key).collect();
+    for key in keys {
+        dismiss_key(key, window, cx);
+    }
+}
+
+fn dismiss_key(key: usize, window: &mut Window, cx: &mut App) {
     let toasts = cx.default_global::<Toasts>();
     let Some(entry) = toasts.list.iter_mut().find(|e| e.key == key && !e.leaving) else {
         return;
@@ -2673,6 +3301,7 @@ pub struct ToastStack {
     motion: Option<Motion>,
     width: f32,
     variant: ToastVariant,
+    max: Option<usize>,
 }
 
 impl ToastStack {
@@ -2683,7 +3312,14 @@ impl ToastStack {
             motion: None,
             width: 340.0,
             variant: ToastVariant::Surface,
+            max: None,
         }
+    }
+
+    /// Show at most this many at once, the newest ones.
+    pub fn max(mut self, max: usize) -> Self {
+        self.max = Some(max.max(1));
+        self
     }
 
     /// How toasts arrive and leave; without one they slide in from the nearer side.
@@ -2722,6 +3358,10 @@ impl RenderOnce for ToastStack {
         if entries.is_empty() {
             return nothing();
         }
+        let mut entries = entries;
+        if let Some(max) = self.max {
+            entries.drain(..entries.len().saturating_sub(max));
+        }
         cx.default_global::<Toasts>().exit = Some(leave_time(self.motion));
         let t = cx.theme().clone();
         let view = window.viewport_size();
@@ -2746,9 +3386,17 @@ impl RenderOnce for ToastStack {
                     }
                     .into()
                 });
+                let on_click = item.on_click.clone();
                 let card = surface(&t)
+                    .id(sub_id(&self.id, format!("card-{key}")))
                     .occlude()
                     .w(px(self.width))
+                    .when_some(on_click, |d, run| {
+                        d.cursor_pointer().on_click(move |_, window, cx| {
+                            run(window, cx);
+                            dismiss_key(key, window, cx);
+                        })
+                    })
                     .map(|d| match self.variant {
                         ToastVariant::Surface => d,
                         ToastVariant::Soft => d
@@ -2779,14 +3427,19 @@ impl RenderOnce for ToastStack {
                                 .size(Size::Sm)
                                 .variant(ButtonVariant::Soft)
                                 .on_click(move |_, window, cx| {
+                                    // Not a click on the toast as well.
+                                    cx.stop_propagation();
                                     run(window, cx);
-                                    dismiss_toast(key, window, cx);
+                                    dismiss_key(key, window, cx);
                                 }),
                         )
                     })
                     .child(close_button(
                         sub_id(&self.id, format!("close-{key}")),
-                        Rc::new(move |window, cx| dismiss_toast(key, window, cx)),
+                        Rc::new(move |window, cx| {
+                            cx.stop_propagation();
+                            dismiss_key(key, window, cx);
+                        }),
                     ));
                 let phase = if leaving { Phase::Exiting } else { Phase::Entering };
                 panel_in(

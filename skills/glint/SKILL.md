@@ -51,6 +51,14 @@ you need; each has the builder methods and working examples. Do not guess method
   `reveal::Appear` around anything else, `reveal::set_defaults` for the whole app.
 - Scrolling areas: `glint::scroll::ScrollView`, styled with `ScrollbarStyle`.
 
+## Pick the right piece
+
+- App window: `TitleBar` (open with `TitleBar::window_options()`, and `window_border` on Linux),
+  `Sidebar`, `Toolbar`, `StatusBar`, `DockLayout`, `Settings`.
+- Large or remote data: `DataGrid` and `List`, which only draw what is on screen. `Table` is for small sets.
+- Markdown or HTML, including streamed answers: `Markdown`.
+- Dates use UTC for "today" unless the app calls `datetime::set_utc_offset(cx, minutes)`.
+
 ## In a browser
 
 The library also compiles to `wasm32-unknown-unknown`. A web app must add its own fonts

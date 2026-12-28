@@ -264,7 +264,8 @@ fn ring(window: &mut Window, cx: &mut App) -> AnyElement {
         .child(
             row()
                 .child(styled(RingProgress::new("fb-r1").value(value).label("done")))
-                .child(styled(RingProgress::new("fb-r2").value(value).diameter(130.0))),
+                .child(styled(RingProgress::new("fb-r2").value(value).diameter(130.0)))
+                .child(styled(RingProgress::new("fb-r3").indeterminate().label("busy"))),
         )
         .child(buttons)
         .into_any_element()

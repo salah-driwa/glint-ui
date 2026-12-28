@@ -20,6 +20,8 @@ pub fn demos() -> Vec<Demo> {
         demo("IconPicker", "Groups and search over every icon", icon_picker),
         demo("EmojiPicker", "Tabs with a gliding underline", emoji_picker),
         demo("Autocomplete", "Suggestions while you type", autocomplete),
+        demo("Select with search", "Groups, a search box and a clear button", search_select),
+        demo("Combobox loading", "Options arrive from the app, plus a footer action", async_combobox),
     ]
 }
 
@@ -283,5 +285,74 @@ fn autocomplete(window: &mut Window, cx: &mut App) -> AnyElement {
                 }),
         )
         .child(label(format!("Value: {value}"), cx))
+        .into_any_element()
+}
+
+fn search_select(window: &mut Window, cx: &mut App) -> AnyElement {
+    let one = keyed("s-one", window, cx, || Some(0_usize));
+    let many = keyed("s-many", window, cx, || vec![3_usize]);
+    let (picked, list) = (*one.read(cx), many.read(cx).clone());
+    let food = || {
+        [
+            ("Apple", "Fruit"),
+            ("Cherry", "Fruit"),
+            ("Mango", "Fruit"),
+            ("Carrot", "Vegetable"),
+            ("Leek", "Vegetable"),
+        ]
+        .map(|(name, group)| SelectOption::new(name).group(group))
+    };
+    let clear = one.clone();
+    row()
+        .items_start()
+        .child(
+            Select::new("food", food())
+                .searchable()
+                .clearable()
+                .selected(picked)
+                .on_change(move |i, _, cx| {
+                    let i = *i;
+                    update(&one, cx, |s| *s = Some(i))
+                })
+                .on_clear(move |_, cx| update(&clear, cx, |s| *s = None)),
+        )
+        .child(
+            MultiSelect::new("foods", food())
+                .searchable()
+                .clearable()
+                .selected(list)
+                .on_change(move |v, _, cx| {
+                    let v = v.clone();
+                    update(&many, cx, |s| *s = v)
+                }),
+        )
+        .child(Select::new("locked", ["Locked"]).selected(Some(0)).disabled(true))
+        .into_any_element()
+}
+
+fn async_combobox(window: &mut Window, cx: &mut App) -> AnyElement {
+    let typed = keyed("a-typed", window, cx, SharedString::default);
+    let busy = keyed("a-busy", window, cx, || false);
+    let (text, loading) = (typed.read(cx).clone(), *busy.read(cx));
+    // Stands in for what a server would send back.
+    let results: Vec<SelectOption> = (1..=3)
+        .map(|i| SelectOption::new(SharedString::from(format!("{text} result {i}"))))
+        .collect();
+    let (input, wait) = (typed.clone(), busy.clone());
+    column()
+        .child(
+            Combobox::new("remote", results)
+                .unfiltered()
+                .loading(loading)
+                .placeholder("Search the server...")
+                .footer("Create new", |_, _, _| {})
+                .on_input(move |v, _, cx| update(&input, cx, |s| *s = v.clone())),
+        )
+        .child(
+            glint::components::button::Button::new("loading")
+                .label(if loading { "Finish loading" } else { "Pretend to load" })
+                .on_click(move |_, _, cx| update(&wait, cx, |s| *s = !*s)),
+        )
+        .child(Combobox::new("off", ["Fixed"]).selected(Some(0)).disabled(true))
         .into_any_element()
 }

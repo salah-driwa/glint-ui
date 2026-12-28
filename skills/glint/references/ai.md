@@ -14,6 +14,10 @@ One message. The user's sits to the right, the assistant's to the left.
 
 ```rust
 pub fn new(id: impl Into<ElementId>, role: ChatRole) -> Self
+pub fn avatar(mut self, avatar: impl IntoElement) -> Self
+pub fn image(mut self, source: impl Into<ImageSource>) -> Self
+pub fn reaction(mut self, label: impl Into<SharedString>, count: usize, mine: bool) -> Self
+pub fn on_react(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self
 pub fn text(mut self, text: impl Into<SharedString>) -> Self
 pub fn name(mut self, name: impl Into<SharedString>) -> Self
 pub fn time(mut self, time: impl Into<SharedString>) -> Self
@@ -22,10 +26,11 @@ pub fn copyable(mut self) -> Self
 
 ### MessageList
 
-A scrolling column of messages that jumps to the newest one when one is added.
+A scrolling column of messages that stays with the newest one, also while it grows, until the reader scrolls up. A button then takes them back.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn handle(mut self, handle: &ScrollHandle) -> Self
 ```
 
 ### PromptInput
@@ -571,6 +576,132 @@ fn voice_pill(window: &mut Window, cx: &mut App) -> AnyElement {
                 .variant(ButtonVariant::Secondary)
                 .on_click(move |_, _, cx| update(&at, cx, |a| *a = (*a + 1) % 5)),
         )
+        .into_any_element()
+}
+```
+
+### Attachment
+
+```rust
+fn attachments(window: &mut Window, cx: &mut App) -> AnyElement {
+    let gone = keyed("gone", window, cx, Vec::<usize>::new);
+    let retried = keyed("retried", window, cx, || false);
+    let files = [
+        ("brief.pdf", "PDF · 1.2 MB", "file-text", Upload::Done),
+        ("render.png", "Image · 4.8 MB", "image", Upload::Sending(0.62)),
+        ("scan.zip", "ZIP · 31 MB", "file", Upload::Failed("Larger than 20 MB".into())),
+    ];
+    let mut list = column();
+    for (ix, (name, meta, icon, state)) in files.into_iter().enumerate() {
+        if gone.read(cx).contains(&ix) {
+            continue;
+        }
+        let (gone, retried_now) = (gone.clone(), retried.clone());
+        let state = match state {
+            Upload::Failed(_) if *retried.read(cx) => Upload::Sending(0.1),
+            other => other,
+        };
+        list = list.child(
+            Attachment::new(("file", ix), name)
+                .meta(meta)
+                .icon(icon)
+                .state(state)
+                .on_retry(move |_, cx| update(&retried_now, cx, |r| *r = true))
+                .on_remove(move |_, cx| update(&gone, cx, |g| g.push(ix))),
+        );
+    }
+    list.into_any_element()
+}
+```
+
+### Marker
+
+```rust
+fn markers(_: &mut Window, _: &mut App) -> AnyElement {
+    column()
+        .w_full()
+        .child(Marker::new("Ana joined the conversation").icon("user"))
+        .child(Marker::new("Today").kind(MarkerKind::Separator))
+        .child(Marker::new("Unread messages").kind(MarkerKind::Separator).tone(Tone::Accent))
+        .child(Marker::new("Messages are end-to-end encrypted").icon("lock").kind(MarkerKind::Bordered))
+        .into_any_element()
+}
+```
+
+### Questionnaire
+
+```rust
+fn questionnaire(window: &mut Window, cx: &mut App) -> AnyElement {
+    let sent = keyed("sent", window, cx, || false);
+    let finished = *sent.read(cx);
+    column()
+        .w(px(360.0))
+        .child(
+            Questionnaire::new("plan")
+                .question("What are you building?", ["A desktop tool", "A dashboard", "A game launcher"])
+                .question("Which theme should it use?", ["Dark", "Light", "Follow the system"])
+                .question("How much motion?", ["Lively", "Subtle", "None"])
+                .on_finish(move |_, _, cx| update(&sent, cx, |s| *s = true)),
+        )
+        .when(finished, |d| d.child(label("Answers sent", cx)))
+        .into_any_element()
+}
+```
+
+### Markdown
+
+```rust
+fn markdown(window: &mut Window, cx: &mut App) -> AnyElement {
+    let shown = keyed("shown", window, cx, || ANSWER.len());
+    let at = *shown.read(cx);
+    if at < ANSWER.len() {
+        let shown = shown.clone();
+        window.on_next_frame(move |_, cx| {
+            update(&shown, cx, |s| *s = (*s + 3).min(ANSWER.len()))
+        });
+    }
+    column()
+        .w(px(440.0))
+        .child(
+            glint::components::text::Markdown::new("answer", &ANSWER[..at])
+                .streaming(at < ANSWER.len()),
+        )
+        .child(
+            Button::new("replay")
+                .label("Stream it again")
+                .size(Size::Sm)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, cx| update(&shown, cx, |s| *s = 0)),
+        )
+        .into_any_element()
+}
+```
+
+### Chat reactions
+
+```rust
+fn reactions(window: &mut Window, cx: &mut App) -> AnyElement {
+    let mine = keyed("mine", window, cx, || [false, false]);
+    let chosen = *mine.read(cx);
+    ChatBubble::new("reacted", ChatRole::Assistant)
+        .avatar(
+            div()
+                .size(px(28.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().accent)
+                .text_color(cx.theme().accent_fg)
+                .child("G"),
+        )
+        .text("Done. The build passes.")
+        .reaction("\u{1F44D}", 2 + chosen[0] as usize, chosen[0])
+        .reaction("\u{1F389}", 1 + chosen[1] as usize, chosen[1])
+        .on_react(move |ix, _, cx| {
+            let ix = *ix;
+            update(&mine, cx, |m| m[ix] = !m[ix]);
+        })
         .into_any_element()
 }
 ```

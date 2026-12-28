@@ -11,7 +11,7 @@ use gpui::{AnimationExt as _, ClickEvent, KeyDownEvent, ScrollHandle, Stateful, 
 use gpui_kit::component::input::{Enter, Escape, MoveDown, MoveUp};
 
 use crate::components::button::{Button, ButtonVariant, Size};
-use crate::components::inputs::{bridge, frame, mini, read_line};
+use crate::components::inputs::{bridge, follow, frame, mini, put_text, read_line};
 use crate::input::{Input, InputState};
 use crate::motion::{SMOOTH, SNAPPY};
 use crate::overlay::{TriggerBounds, floating, probe, trigger_bounds};
@@ -135,8 +135,96 @@ fn chevron(id: ElementId, t: &Theme, open: bool) -> impl IntoElement + use<> {
     )
 }
 
-fn empty_row(t: &Theme, text: &'static str) -> gpui::Div {
-    div().px(px(9.0)).py(px(8.0)).text_color(t.fg_subtle).child(text)
+fn empty_row(t: &Theme, text: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .px(px(9.0))
+        .py(px(8.0))
+        .text_color(t.fg_subtle)
+        .child(text.into())
+}
+
+/// The options whose label contains `query`, which is already lower case.
+fn matching(options: &[SelectOption], query: &str) -> Vec<usize> {
+    options
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| query.is_empty() || o.label.to_lowercase().contains(query))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The group heading above the row at `at`, when a new group starts there.
+fn heading(options: &[SelectOption], shown: &[usize], at: usize) -> Option<SharedString> {
+    let group = options[shown[at]].group.clone()?;
+    (at == 0 || options[shown[at - 1]].group.as_ref() != Some(&group)).then_some(group)
+}
+
+/// Where the row at `at` sits among the children of its list, headings included.
+fn child_of(options: &[SelectOption], shown: &[usize], at: usize) -> usize {
+    at + (0..=at).filter(|&i| heading(options, shown, i).is_some()).count()
+}
+
+fn group_row(t: &Theme, name: SharedString) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(9.0))
+        .pt(px(8.0))
+        .pb(px(3.0))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.fg_subtle)
+        .child(name)
+}
+
+/// The search box at the top of a panel: its state and the lower case query.
+fn search_box(
+    id: &ElementId,
+    menu: &Entity<Menu>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Entity<InputState>, String) {
+    let state = crate::input::text_state(sub_id(id, "search"), "Search...", window, cx);
+    let events = bridge(sub_id(id, "search-events"), &state, read_line, window, cx);
+    let typed: ValueHandler<SharedString> = {
+        let menu = menu.clone();
+        Rc::new(move |_, _, cx| {
+            update(&menu, cx, |m| {
+                m.highlight = None;
+                m.scroll.scroll_to_item(0);
+            })
+        })
+    };
+    events.update(cx, |b, _| b.change = Some(typed));
+    let query = state.read(cx).value().to_lowercase();
+    (state, query)
+}
+
+/// Empty the search box and put the cursor in it, as a panel opens.
+fn start_search(state: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    state.update(cx, |s, cx| {
+        s.set_value("", window, cx);
+        s.focus(window, cx);
+    });
+}
+
+fn search_row(t: &Theme, state: &Entity<InputState>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(9.0))
+        .h(px(34.0))
+        .mb(px(4.0))
+        .border_b_1()
+        .border_color(t.border)
+        .child(Icon::new("search").size(14.0).color(t.fg_subtle))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(state).appearance(false).bordered(false)),
+        )
 }
 
 /// Move the highlight by one row, wrapping and skipping disabled rows.
@@ -186,6 +274,8 @@ pub struct SelectOption {
     pub icon: Option<SharedString>,
     pub detail: Option<SharedString>,
     pub disabled: bool,
+    /// The heading this option is listed under.
+    pub group: Option<SharedString>,
 }
 
 impl SelectOption {
@@ -195,7 +285,14 @@ impl SelectOption {
             icon: None,
             detail: None,
             disabled: false,
+            group: None,
         }
+    }
+
+    /// Put under a heading. Keep the options of one group next to each other.
+    pub fn group(mut self, group: impl Into<SharedString>) -> Self {
+        self.group = Some(group.into());
+        self
     }
 
     pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
@@ -268,7 +365,12 @@ pub struct Select {
     label: Option<SharedString>,
     placeholder: SharedString,
     width: f32,
+    disabled: bool,
+    searchable: bool,
+    clearable: bool,
+    empty_text: Option<SharedString>,
     on_change: Option<ValueHandler<usize>>,
+    on_clear: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
 impl Select {
@@ -283,8 +385,43 @@ impl Select {
             label: None,
             placeholder: "Select...".into(),
             width: 220.0,
+            disabled: false,
+            searchable: false,
+            clearable: false,
+            empty_text: None,
             on_change: None,
+            on_clear: None,
         }
+    }
+
+    /// Greyed out; it does not open.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// A search box at the top of the panel that filters the options.
+    pub fn searchable(mut self) -> Self {
+        self.searchable = true;
+        self
+    }
+
+    /// An x that empties the choice; it calls [`Self::on_clear`].
+    pub fn clearable(mut self) -> Self {
+        self.clearable = true;
+        self
+    }
+
+    /// What the panel says when there is nothing to show.
+    pub fn empty_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.empty_text = Some(text.into());
+        self
+    }
+
+    /// The clear button was pressed: set the selection to `None`.
+    pub fn on_clear(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_clear = Some(Rc::new(f));
+        self
     }
 
     pub fn selected(mut self, selected: Option<usize>) -> Self {
@@ -319,22 +456,46 @@ impl RenderOnce for Select {
         let id = self.id;
         let menu = keyed(sub_id(&id, "menu"), window, cx, Menu::default);
         let area = trigger_bounds(sub_id(&id, "area"), window, cx);
-        let focus = focus_of(sub_id(&id, "focus"), window, cx);
+        let focus = focus_of(sub_id(&id, "focus"), window, cx)
+            .tab_index(0)
+            .tab_stop(true);
+        let disabled = self.disabled;
+        if disabled && menu.read(cx).open {
+            menu.update(cx, |m, _| m.open = false);
+        }
         let (open, highlight, scroll) = {
             let m = menu.read(cx);
             (m.open, m.highlight, m.scroll.clone())
         };
+        let search = self.searchable.then(|| search_box(&id, &menu, window, cx));
+        let (search, query) = match search {
+            Some((state, query)) => (Some(state), query),
+            None => (None, String::new()),
+        };
         let options = self.options;
+        let shown: Rc<Vec<usize>> = Rc::new(matching(&options, &query));
+        // While searching, the first match is ready for enter.
+        let highlight = highlight
+            .filter(|i| shown.contains(i))
+            .or_else(|| {
+                (!query.is_empty())
+                    .then(|| shown.iter().copied().find(|&i| !options[i].disabled))
+                    .flatten()
+            });
         let selected = self.selected;
         let on_change = self.on_change;
 
         let pick: Rc<dyn Fn(usize, &mut Window, &mut App)> = {
             let (menu, options) = (menu.clone(), options.clone());
+            let back = search.is_some().then(|| focus.clone());
             Rc::new(move |i, window, cx| {
                 if options.get(i).is_none_or(|o| o.disabled) {
                     return;
                 }
                 update(&menu, cx, |m| m.open = false);
+                if let Some(focus) = &back {
+                    window.focus(focus, cx);
+                }
                 if let Some(on_change) = &on_change {
                     on_change(&i, window, cx);
                 }
@@ -359,9 +520,23 @@ impl RenderOnce for Select {
                     .when(current.is_none(), |d| d.text_color(t.fg_subtle))
                     .child(current.map_or(self.placeholder, |o| o.label.clone())),
             );
+        let clear = (self.clearable && current.is_some() && !disabled).then(|| {
+            let on_clear = self.on_clear.clone();
+            mini(sub_id(&id, "clear"), "x", &t, move |window, cx| {
+                if let Some(f) = &on_clear {
+                    f(window, cx);
+                }
+            })
+        });
 
-        let click = (menu.clone(), pick.clone());
-        let keys = (menu.clone(), options.clone(), scroll.clone());
+        let click = (menu.clone(), pick.clone(), search.clone());
+        let keys = (
+            menu.clone(),
+            options.clone(),
+            shown.clone(),
+            scroll.clone(),
+            search.clone(),
+        );
         let trigger = div()
             .id(sub_id(&id, "trigger"))
             .relative()
@@ -371,65 +546,88 @@ impl RenderOnce for Select {
             .w_full()
             .h(px(36.0))
             .px(px(12.0))
-            .cursor_pointer()
-            .track_focus(&focus)
             .child(probe(&area))
             .child(value)
+            .children(clear)
             .child(chevron(sub_id(&id, "chevron"), &t, open))
-            .on_click(move |e: &ClickEvent, window, cx| {
-                let (menu, pick) = &click;
-                let (open, highlight) = {
-                    let m = menu.read(cx);
-                    (m.open, m.highlight)
-                };
-                if open && e.is_keyboard() {
-                    if let Some(i) = highlight {
-                        pick(i, window, cx);
-                    }
-                    update(menu, cx, |m| m.open = false);
-                } else {
-                    update(menu, cx, |m| {
-                        m.open = !open;
-                        m.highlight = selected;
-                    });
-                }
-            })
-            .on_key_down(move |e: &KeyDownEvent, _, cx| {
-                let (menu, options, scroll) = &keys;
-                let delta = match e.keystroke.key.as_str() {
-                    "down" => 1,
-                    "up" => -1,
-                    "escape" | "tab" => {
-                        if menu.read(cx).open {
+            .when(!disabled, |d| {
+                d.cursor_pointer()
+                    .track_focus(&focus)
+                    .on_click(move |e: &ClickEvent, window, cx| {
+                        let (menu, pick, search) = &click;
+                        let (open, highlight) = {
+                            let m = menu.read(cx);
+                            (m.open, m.highlight)
+                        };
+                        if open && e.is_keyboard() {
+                            if let Some(i) = highlight {
+                                pick(i, window, cx);
+                            }
                             update(menu, cx, |m| m.open = false);
-                            cx.stop_propagation();
+                        } else {
+                            update(menu, cx, |m| {
+                                m.open = !open;
+                                m.highlight = selected;
+                            });
+                            if let Some(search) = search.as_ref().filter(|_| !open) {
+                                start_search(search, window, cx);
+                            }
                         }
-                        return;
-                    }
-                    _ => return,
-                };
-                cx.stop_propagation();
-                let (open, highlight) = {
-                    let m = menu.read(cx);
-                    (m.open, m.highlight)
-                };
-                let next = if open {
-                    step(highlight, delta, options.len(), |i| !options[i].disabled)
-                } else {
-                    selected
-                };
-                if let Some(i) = next {
-                    scroll.scroll_to_item(i);
-                }
-                update(menu, cx, |m| {
-                    m.open = true;
-                    m.highlight = next;
-                });
+                    })
+                    .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                        let (menu, options, shown, scroll, search) = &keys;
+                        let delta = match e.keystroke.key.as_str() {
+                            "down" => 1,
+                            "up" => -1,
+                            "escape" | "tab" => {
+                                if menu.read(cx).open {
+                                    update(menu, cx, |m| m.open = false);
+                                    cx.stop_propagation();
+                                }
+                                return;
+                            }
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        let (open, highlight) = {
+                            let m = menu.read(cx);
+                            (m.open, m.highlight)
+                        };
+                        let next = if open {
+                            let at = highlight.and_then(|i| shown.iter().position(|&s| s == i));
+                            step(at, delta, shown.len(), |at| !options[shown[at]].disabled)
+                                .map(|at| shown[at])
+                        } else {
+                            selected
+                        };
+                        if let Some(at) = next.and_then(|i| shown.iter().position(|&s| s == i)) {
+                            scroll.scroll_to_item(child_of(options, shown, at));
+                        }
+                        update(menu, cx, |m| {
+                            m.open = true;
+                            m.highlight = next;
+                        });
+                        if let Some(search) = search.as_ref().filter(|_| !open) {
+                            start_search(search, window, cx);
+                        }
+                    })
             });
 
-        let popup = dropdown(&id, &menu, &area, self.width, 270.0, window, cx, |_, _| {
+        let empty_text = self.empty_text;
+        let max_height = if search.is_some() { 310.0 } else { 270.0 };
+        let popup = dropdown(&id, &menu, &area, self.width, max_height, window, cx, |_, _| {
             let mut list = scroller(sub_id(&id, "list"), 260.0, Some(&scroll));
-            for (i, option) in options.iter().enumerate() {
+            if shown.is_empty() {
+                let text = empty_text.unwrap_or_else(|| {
+                    if options.is_empty() { "No options" } else { "No matches" }.into()
+                });
+                list = list.child(empty_row(&t, text));
+            }
+            for (at, &i) in shown.iter().enumerate() {
+                let option = &options[i];
+                if let Some(name) = heading(&options, &shown, at) {
+                    list = list.child(group_row(&t, name));
+                }
                 let pick = pick.clone();
                 let row = option_row(
                     sub_id(&id, format!("opt-{i}")),
@@ -442,7 +640,45 @@ impl RenderOnce for Select {
                 .on_click(move |_, window, cx| pick(i, window, cx));
                 list = list.child(row);
             }
-            list.into_any_element()
+            let Some(search) = search else {
+                return list.into_any_element();
+            };
+            let mover = |delta: isize| {
+                let (menu, shown, options, scroll) =
+                    (menu.clone(), shown.clone(), options.clone(), scroll.clone());
+                move |cx: &mut App| {
+                    let at = highlight.and_then(|i| shown.iter().position(|&s| s == i));
+                    let next = step(at, delta, shown.len(), |at| !options[shown[at]].disabled);
+                    if let Some(at) = next {
+                        scroll.scroll_to_item(child_of(&options, &shown, at));
+                        let i = shown[at];
+                        update(&menu, cx, |m| m.highlight = Some(i));
+                    }
+                    cx.stop_propagation();
+                }
+            };
+            let (down, up) = (mover(1), mover(-1));
+            let enter = pick.clone();
+            let (escape, back) = (menu.clone(), focus.clone());
+            div()
+                .flex()
+                .flex_col()
+                .capture_action(move |_: &MoveDown, _, cx| down(cx))
+                .capture_action(move |_: &MoveUp, _, cx| up(cx))
+                .capture_action(move |_: &Enter, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(i) = highlight {
+                        enter(i, window, cx);
+                    }
+                })
+                .capture_action(move |_: &Escape, window, cx| {
+                    cx.stop_propagation();
+                    update(&escape, cx, |m| m.open = false);
+                    window.focus(&back, cx);
+                })
+                .child(search_row(&t, &search))
+                .child(list)
+                .into_any_element()
         });
 
         div()
@@ -451,11 +687,12 @@ impl RenderOnce for Select {
             .flex_none()
             .gap(px(5.0))
             .w(px(self.width))
+            .when(disabled, |d| d.opacity(0.5))
             .children(self.label.map(|l| caption(&t, l)))
             .child(frame(
                 sub_id(&id, "frame"),
                 &t,
-                open || focus.is_focused(window),
+                !disabled && (open || focus.is_focused(window)),
                 false,
                 trigger,
             ))
@@ -475,6 +712,10 @@ pub struct MultiSelect {
     selected: Vec<usize>,
     placeholder: SharedString,
     width: f32,
+    disabled: bool,
+    searchable: bool,
+    clearable: bool,
+    empty_text: Option<SharedString>,
     on_change: Option<ValueHandler<Vec<usize>>>,
 }
 
@@ -489,8 +730,36 @@ impl MultiSelect {
             selected: Vec::new(),
             placeholder: "Select...".into(),
             width: 280.0,
+            disabled: false,
+            searchable: false,
+            clearable: false,
+            empty_text: None,
             on_change: None,
         }
+    }
+
+    /// Greyed out; it does not open and the chips stay.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// A search box at the top of the panel that filters the options.
+    pub fn searchable(mut self) -> Self {
+        self.searchable = true;
+        self
+    }
+
+    /// An x in the field that removes every choice.
+    pub fn clearable(mut self) -> Self {
+        self.clearable = true;
+        self
+    }
+
+    /// What the panel says when there is nothing to show.
+    pub fn empty_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.empty_text = Some(text.into());
+        self
     }
 
     pub fn selected(mut self, selected: impl IntoIterator<Item = usize>) -> Self {
@@ -532,12 +801,30 @@ impl RenderOnce for MultiSelect {
         let id = self.id;
         let menu = keyed(sub_id(&id, "menu"), window, cx, Menu::default);
         let area = trigger_bounds(sub_id(&id, "area"), window, cx);
-        let focus = focus_of(sub_id(&id, "focus"), window, cx);
+        let focus = focus_of(sub_id(&id, "focus"), window, cx)
+            .tab_index(0)
+            .tab_stop(true);
+        let disabled_all = self.disabled;
+        if disabled_all && menu.read(cx).open {
+            menu.update(cx, |m, _| m.open = false);
+        }
         let (open, highlight, scroll) = {
             let m = menu.read(cx);
             (m.open, m.highlight, m.scroll.clone())
         };
+        let search = self.searchable.then(|| search_box(&id, &menu, window, cx));
+        let (search, query) = match search {
+            Some((state, query)) => (Some(state), query),
+            None => (None, String::new()),
+        };
         let options = self.options;
+        let shown: Rc<Vec<usize>> = Rc::new(matching(&options, &query));
+        // While searching, the first match is ready for enter.
+        let highlight = highlight.filter(|i| shown.contains(i)).or_else(|| {
+            (!query.is_empty())
+                .then(|| shown.iter().copied().find(|&i| !options[i].disabled))
+                .flatten()
+        });
         let selected = Rc::new(self.selected);
         let on_change = self.on_change;
         let change: Rc<dyn Fn(Vec<usize>, &mut Window, &mut App)> = Rc::new(move |next, window, cx| {
@@ -572,12 +859,17 @@ impl RenderOnce for MultiSelect {
                 .bg(t.soft(Tone::Accent))
                 .text_size(px(12.0))
                 .child(option.label.clone())
-                .child(mini(
-                    sub_id(&id, format!("chip-x-{i}")),
-                    "x",
-                    &t,
-                    move |window, cx| change(toggled(&selected, i), window, cx),
-                ));
+                .map(|chip| {
+                    if disabled_all {
+                        return chip.pr(px(9.0));
+                    }
+                    chip.child(mini(
+                        sub_id(&id, format!("chip-x-{i}")),
+                        "x",
+                        &t,
+                        move |window, cx| change(toggled(&selected, i), window, cx),
+                    ))
+                });
             chips = chips.child(motion::enter(
                 sub_id(&id, format!("chip-{i}")),
                 (-8.0, 0.0),
@@ -586,8 +878,20 @@ impl RenderOnce for MultiSelect {
             ));
         }
 
-        let click = (menu.clone(), change.clone(), selected.clone());
-        let keys = (menu.clone(), options.clone(), scroll.clone());
+        let clear = (self.clearable && !selected.is_empty() && !disabled_all).then(|| {
+            let change = change.clone();
+            mini(sub_id(&id, "clear"), "x", &t, move |window, cx| {
+                change(Vec::new(), window, cx)
+            })
+        });
+        let click = (menu.clone(), change.clone(), selected.clone(), search.clone());
+        let keys = (
+            menu.clone(),
+            options.clone(),
+            shown.clone(),
+            scroll.clone(),
+            search.clone(),
+        );
         let trigger = div()
             .id(sub_id(&id, "trigger"))
             .relative()
@@ -598,58 +902,83 @@ impl RenderOnce for MultiSelect {
             .min_h(px(36.0))
             .p(px(5.0))
             .pr(px(10.0))
-            .cursor_pointer()
-            .track_focus(&focus)
             .child(probe(&area))
             .child(chips)
+            .children(clear)
             .child(chevron(sub_id(&id, "chevron"), &t, open))
-            .on_click(move |e: &ClickEvent, window, cx| {
-                let (menu, change, selected) = &click;
-                let (open, highlight) = {
-                    let m = menu.read(cx);
-                    (m.open, m.highlight)
-                };
-                if open && e.is_keyboard() {
-                    if let Some(i) = highlight {
-                        change(toggled(selected, i), window, cx);
-                    }
-                } else {
-                    update(menu, cx, |m| {
-                        m.open = !open;
-                        m.highlight = None;
-                    });
-                }
-            })
-            .on_key_down(move |e: &KeyDownEvent, _, cx| {
-                let (menu, options, scroll) = &keys;
-                let delta = match e.keystroke.key.as_str() {
-                    "down" => 1,
-                    "up" => -1,
-                    "escape" | "tab" => {
-                        if menu.read(cx).open {
-                            update(menu, cx, |m| m.open = false);
-                            cx.stop_propagation();
+            .when(!disabled_all, |d| {
+                d.cursor_pointer()
+                    .track_focus(&focus)
+                    .on_click(move |e: &ClickEvent, window, cx| {
+                        let (menu, change, selected, search) = &click;
+                        let (open, highlight) = {
+                            let m = menu.read(cx);
+                            (m.open, m.highlight)
+                        };
+                        if open && e.is_keyboard() {
+                            if let Some(i) = highlight {
+                                change(toggled(selected, i), window, cx);
+                            }
+                        } else {
+                            update(menu, cx, |m| {
+                                m.open = !open;
+                                m.highlight = None;
+                            });
+                            if let Some(search) = search.as_ref().filter(|_| !open) {
+                                start_search(search, window, cx);
+                            }
                         }
-                        return;
-                    }
-                    _ => return,
-                };
-                cx.stop_propagation();
-                let next = step(menu.read(cx).highlight, delta, options.len(), |i| {
-                    !options[i].disabled
-                });
-                if let Some(i) = next {
-                    scroll.scroll_to_item(i);
-                }
-                update(menu, cx, |m| {
-                    m.open = true;
-                    m.highlight = next;
-                });
+                    })
+                    .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                        let (menu, options, shown, scroll, search) = &keys;
+                        let delta = match e.keystroke.key.as_str() {
+                            "down" => 1,
+                            "up" => -1,
+                            "escape" | "tab" => {
+                                if menu.read(cx).open {
+                                    update(menu, cx, |m| m.open = false);
+                                    cx.stop_propagation();
+                                }
+                                return;
+                            }
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        let (open, highlight) = {
+                            let m = menu.read(cx);
+                            (m.open, m.highlight)
+                        };
+                        let at = highlight.and_then(|i| shown.iter().position(|&s| s == i));
+                        let next = step(at, delta, shown.len(), |at| !options[shown[at]].disabled);
+                        if let Some(at) = next {
+                            scroll.scroll_to_item(child_of(options, shown, at));
+                        }
+                        let next = next.map(|at| shown[at]);
+                        update(menu, cx, |m| {
+                            m.open = true;
+                            m.highlight = next;
+                        });
+                        if let Some(search) = search.as_ref().filter(|_| !open) {
+                            start_search(search, window, cx);
+                        }
+                    })
             });
 
-        let popup = dropdown(&id, &menu, &area, self.width, 310.0, window, cx, |_, _| {
+        let empty_text = self.empty_text;
+        let max_height = if search.is_some() { 350.0 } else { 310.0 };
+        let popup = dropdown(&id, &menu, &area, self.width, max_height, window, cx, |_, _| {
             let mut list = scroller(sub_id(&id, "list"), 250.0, Some(&scroll));
-            for (i, option) in options.iter().enumerate() {
+            if shown.is_empty() {
+                let text = empty_text.unwrap_or_else(|| {
+                    if options.is_empty() { "No options" } else { "No matches" }.into()
+                });
+                list = list.child(empty_row(&t, text));
+            }
+            for (at, &i) in shown.iter().enumerate() {
+                let option = &options[i];
+                if let Some(name) = heading(&options, &shown, at) {
+                    list = list.child(group_row(&t, name));
+                }
                 let (change, selected) = (change.clone(), selected.clone());
                 let disabled = option.disabled;
                 let row = option_row(
@@ -676,9 +1005,43 @@ impl RenderOnce for MultiSelect {
                     .size(Size::Sm)
                     .on_click(move |_, window, cx| change(next.clone(), window, cx))
             };
+            let mover = |delta: isize| {
+                let (menu, shown, options, scroll) =
+                    (menu.clone(), shown.clone(), options.clone(), scroll.clone());
+                move |cx: &mut App| {
+                    let at = highlight.and_then(|i| shown.iter().position(|&s| s == i));
+                    let next = step(at, delta, shown.len(), |at| !options[shown[at]].disabled);
+                    if let Some(at) = next {
+                        scroll.scroll_to_item(child_of(&options, &shown, at));
+                        let i = shown[at];
+                        update(&menu, cx, |m| m.highlight = Some(i));
+                    }
+                    cx.stop_propagation();
+                }
+            };
+            let (down, up) = (mover(1), mover(-1));
+            let enter = (change.clone(), selected.clone());
+            let (escape, back) = (menu.clone(), focus.clone());
             div()
                 .flex()
                 .flex_col()
+                .when_some(search, |d, search| {
+                    d.capture_action(move |_: &MoveDown, _, cx| down(cx))
+                        .capture_action(move |_: &MoveUp, _, cx| up(cx))
+                        .capture_action(move |_: &Enter, window, cx| {
+                            cx.stop_propagation();
+                            let (change, selected) = &enter;
+                            if let Some(i) = highlight {
+                                change(toggled(selected, i), window, cx);
+                            }
+                        })
+                        .capture_action(move |_: &Escape, window, cx| {
+                            cx.stop_propagation();
+                            update(&escape, cx, |m| m.open = false);
+                            window.focus(&back, cx);
+                        })
+                        .child(search_row(&t, &search))
+                })
                 .child(list)
                 .child(
                     div()
@@ -699,10 +1062,11 @@ impl RenderOnce for MultiSelect {
             .flex_col()
             .flex_none()
             .w(px(self.width))
+            .when(disabled_all, |d| d.opacity(0.5))
             .child(frame(
                 sub_id(&id, "frame"),
                 &t,
-                open || focus.is_focused(window),
+                !disabled_all && (open || focus.is_focused(window)),
                 false,
                 trigger,
             ))
@@ -721,8 +1085,14 @@ pub struct Combobox {
     id: ElementId,
     options: Rc<Vec<SelectOption>>,
     default_selected: Option<usize>,
+    selected: Option<Option<usize>>,
     placeholder: SharedString,
     width: f32,
+    disabled: bool,
+    loading: bool,
+    unfiltered: bool,
+    empty_text: Option<SharedString>,
+    footer: Option<(SharedString, ValueHandler<SharedString>)>,
     on_change: Option<ValueHandler<usize>>,
     on_input: Option<ValueHandler<SharedString>>,
 }
@@ -736,8 +1106,14 @@ impl Combobox {
             id: id.into(),
             options: into_options(options),
             default_selected: None,
+            selected: None,
             placeholder: "Type to search...".into(),
             width: 240.0,
+            disabled: false,
+            loading: false,
+            unfiltered: false,
+            empty_text: None,
+            footer: None,
             on_change: None,
             on_input: None,
         }
@@ -745,6 +1121,46 @@ impl Combobox {
 
     pub fn default_selected(mut self, selected: usize) -> Self {
         self.default_selected = Some(selected);
+        self
+    }
+
+    /// Set from the app: the box takes this choice whenever it changes between renders.
+    pub fn selected(mut self, selected: Option<usize>) -> Self {
+        self.selected = Some(selected);
+        self
+    }
+
+    /// Greyed out; it cannot be typed in or opened.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// A spinner row in the panel while the app fetches options.
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
+    /// Show every option as given: for options the app already filtered from [`Self::on_input`].
+    pub fn unfiltered(mut self) -> Self {
+        self.unfiltered = true;
+        self
+    }
+
+    /// What the panel says when nothing matches.
+    pub fn empty_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.empty_text = Some(text.into());
+        self
+    }
+
+    /// An action under the list, e.g. "Create new"; it receives the typed text.
+    pub fn footer(
+        mut self,
+        label: impl Into<SharedString>,
+        f: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.footer = Some((label.into(), Rc::new(f)));
         self
     }
 
@@ -778,7 +1194,7 @@ impl RenderOnce for Combobox {
         let options = self.options;
         let menu = keyed(sub_id(&id, "menu"), window, cx, Menu::default);
         let area = trigger_bounds(sub_id(&id, "area"), window, cx);
-        let default_selected = self.default_selected;
+        let default_selected = self.selected.unwrap_or(self.default_selected);
         let chosen = keyed(sub_id(&id, "chosen"), window, cx, move || default_selected);
         let initial = default_selected
             .and_then(|i| options.get(i))
@@ -790,6 +1206,18 @@ impl RenderOnce for Combobox {
                 .placeholder(placeholder)
                 .default_value(initial)
         });
+        if let Some(next) = follow(sub_id(&id, "controlled"), &self.selected, window, cx) {
+            chosen.update(cx, |c, _| *c = next);
+            let label = next
+                .and_then(|i| options.get(i))
+                .map(|o| o.label.clone())
+                .unwrap_or_default();
+            put_text(&state, label, window, cx);
+        }
+        let disabled = self.disabled;
+        if disabled && menu.read(cx).open {
+            menu.update(cx, |m, _| m.open = false);
+        }
         let events = bridge(sub_id(&id, "events"), &state, read_line, window, cx);
         let on_input = self.on_input;
         let typed: ValueHandler<SharedString> = {
@@ -821,19 +1249,12 @@ impl RenderOnce for Combobox {
         let showing_choice = selected
             .and_then(|i| options.get(i))
             .is_some_and(|o| o.label == text);
-        let query = if showing_choice {
+        let query = if showing_choice || self.unfiltered {
             String::new()
         } else {
             text.to_lowercase()
         };
-        let matches: Rc<Vec<usize>> = Rc::new(
-            options
-                .iter()
-                .enumerate()
-                .filter(|(_, o)| o.label.to_lowercase().contains(&query))
-                .map(|(i, _)| i)
-                .collect(),
-        );
+        let matches: Rc<Vec<usize>> = Rc::new(matching(&options, &query));
         let (open, highlight, scroll) = {
             let m = menu.read(cx);
             (m.open, m.highlight, m.scroll.clone())
@@ -872,7 +1293,7 @@ impl RenderOnce for Combobox {
                     Some(highlight)
                 };
                 if let Some(at) = next {
-                    scroll.scroll_to_item(at);
+                    scroll.scroll_to_item(child_of(&options, &matches, at));
                 }
                 update(&menu, cx, |m| {
                     m.open = true;
@@ -899,20 +1320,44 @@ impl RenderOnce for Combobox {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&state).appearance(false).bordered(false)),
+                    .child(
+                        Input::new(&state)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(disabled),
+                    ),
             )
             .child(chevron(sub_id(&id, "chevron"), &t, open))
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                update(&reopen, cx, |m| m.open = true)
+            .when(!disabled, |d| {
+                d.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    update(&reopen, cx, |m| m.open = true)
+                })
             });
 
-        let popup = dropdown(&id, &menu, &area, self.width, 270.0, window, cx, |_, _| {
+        let (loading, empty_text) = (self.loading, self.empty_text);
+        let footer = self.footer;
+        let max_height = if footer.is_some() { 310.0 } else { 270.0 };
+        let popup = dropdown(&id, &menu, &area, self.width, max_height, window, cx, |_, _| {
             let mut list = scroller(sub_id(&id, "list"), 260.0, Some(&scroll));
-            if matches.is_empty() {
-                list = list.child(empty_row(&t, "No matches"));
+            if loading {
+                list = list.child(
+                    empty_row(&t, "Loading...")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(Icon::new("loader-circle").size(14.0).color(t.fg_muted).spin()),
+                );
+            } else if matches.is_empty() {
+                list = list.child(empty_row(
+                    &t,
+                    empty_text.unwrap_or_else(|| "No matches".into()),
+                ));
             }
             for (at, &i) in matches.iter().enumerate() {
                 let option = &options[i];
+                if let Some(name) = heading(&options, &matches, at) {
+                    list = list.child(group_row(&t, name));
+                }
                 let pick = pick.clone();
                 let row = option_row(
                     sub_id(&id, format!("opt-{i}")),
@@ -925,7 +1370,34 @@ impl RenderOnce for Combobox {
                 .on_click(move |_, window, cx| pick(i, window, cx));
                 list = list.child(row);
             }
-            list.into_any_element()
+            let Some((label, f)) = footer else {
+                return list.into_any_element();
+            };
+            let (menu, state) = (menu.clone(), state.clone());
+            div()
+                .flex()
+                .flex_col()
+                .child(list)
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .mt(px(4.0))
+                        .border_t_1()
+                        .border_color(t.border)
+                        .child(
+                            Button::new(sub_id(&id, "footer"))
+                                .label(label)
+                                .icon("plus")
+                                .variant(ButtonVariant::Ghost)
+                                .size(Size::Sm)
+                                .on_click(move |_, window, cx| {
+                                    let text = state.read(cx).value();
+                                    update(&menu, cx, |m| m.open = false);
+                                    f(&text, window, cx);
+                                }),
+                        ),
+                )
+                .into_any_element()
         });
 
         div()
@@ -933,6 +1405,7 @@ impl RenderOnce for Combobox {
             .flex_col()
             .flex_none()
             .w(px(self.width))
+            .when(disabled, |d| d.opacity(0.5))
             .capture_action(move |_: &MoveDown, _, cx| down(cx))
             .capture_action(move |_: &MoveUp, _, cx| up(cx))
             .capture_action(move |_: &Enter, window, cx| {
@@ -950,7 +1423,13 @@ impl RenderOnce for Combobox {
                     cx.stop_propagation();
                 }
             })
-            .child(frame(sub_id(&id, "frame"), &t, focused, false, trigger))
+            .child(frame(
+                sub_id(&id, "frame"),
+                &t,
+                focused && !disabled,
+                false,
+                trigger,
+            ))
             .children(popup)
     }
 }

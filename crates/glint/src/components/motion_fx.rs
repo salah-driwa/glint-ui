@@ -1216,6 +1216,9 @@ pub struct Carousel {
     slide: Build,
     height: f32,
     autoplay: Option<f32>,
+    per_view: usize,
+    index: Option<usize>,
+    on_change: Option<ValueHandler<usize>>,
 }
 
 impl Carousel {
@@ -1230,7 +1233,28 @@ impl Carousel {
             slide: Rc::new(slide),
             height: 160.0,
             autoplay: None,
+            per_view: 1,
+            index: None,
+            on_change: None,
         }
+    }
+
+    /// Show this many slides side by side; it still moves one at a time.
+    pub fn per_view(mut self, slides: usize) -> Self {
+        self.per_view = slides.max(1);
+        self
+    }
+
+    /// Control which slide is first. Without this the carousel keeps track itself.
+    pub fn index(mut self, index: usize) -> Self {
+        self.index = Some(index);
+        self
+    }
+
+    /// Told the slide the carousel wants to show: arrows, dots, dragging, keys and autoplay.
+    pub fn on_change(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(f));
+        self
     }
 
     pub fn height(mut self, height: f32) -> Self {
@@ -1249,6 +1273,9 @@ impl RenderOnce for Carousel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let count = self.count.max(1);
+        let per = self.per_view.min(count);
+        // The number of places it can rest.
+        let stops = count - per + 1;
         let view = trigger_bounds(sub_id(&self.id, "view"), window, cx);
         let width = f32::from(view.read(cx).0.size.width);
         let state = keyed(sub_id(&self.id, "slides"), window, cx, || Slides {
@@ -1257,21 +1284,50 @@ impl RenderOnce for Carousel {
             press: None,
             hover: false,
         });
+        if let Some(controlled) = self.index
+            && state.read(cx).index != controlled
+        {
+            state.update(cx, |s, _| s.go(controlled));
+        }
+        let controlled = self.index.is_some();
+        let on_change = self.on_change;
+        let go: Rc<dyn Fn(usize, &mut Window, &mut App)> = {
+            let state = state.clone();
+            Rc::new(move |to, window, cx| {
+                update(&state, cx, |s| {
+                    if controlled {
+                        s.since = Instant::now();
+                    } else {
+                        s.go(to);
+                    }
+                });
+                if let Some(f) = &on_change {
+                    f(&to, window, cx);
+                }
+            })
+        };
         if let Some(every) = self.autoplay.filter(|_| !cx.reduce_motion()) {
-            state.update(cx, |s, _| {
+            let next = state.update(cx, |s, _| {
                 if s.hover || s.press.is_some() {
                     s.since = Instant::now();
                 } else if s.since.elapsed().as_secs_f32() > every {
-                    s.go((s.index + 1) % count);
+                    s.since = Instant::now();
+                    return Some((s.index + 1) % stops);
                 }
+                None
             });
+            if let Some(next) = next {
+                let go = go.clone();
+                window.defer(cx, move |window, cx| go(next, window, cx));
+            }
             window.request_animation_frame();
         }
         if width == 0.0 {
             // The slides need the measured width.
             window.request_animation_frame();
         }
-        let index = state.read(cx).index.min(count - 1);
+        let index = state.read(cx).index.min(stops - 1);
+        let slide_width = width / per as f32;
 
         let mut track = div().absolute().top_0().h_full();
         for ix in 0..self.count {
@@ -1281,8 +1337,8 @@ impl RenderOnce for Carousel {
                     div()
                         .absolute()
                         .top_0()
-                        .left(px(ix as f32 * width))
-                        .w(px(width))
+                        .left(px(ix as f32 * slide_width))
+                        .w(px(slide_width))
                         .h_full()
                         .child(content),
                 );
@@ -1290,35 +1346,50 @@ impl RenderOnce for Carousel {
         }
 
         let release = {
-            let state = state.clone();
-            move |x: f32, cx: &mut App| {
-                update(&state, cx, |s| {
-                    if let Some(from) = s.press.take() {
-                        if x - from < -40.0 && s.index + 1 < count {
-                            s.go(s.index + 1);
-                        } else if x - from > 40.0 && s.index > 0 {
-                            s.go(s.index - 1);
-                        }
-                    }
-                })
+            let (state, go) = (state.clone(), go.clone());
+            move |x: f32, window: &mut Window, cx: &mut App| {
+                let Some(from) = state.update(cx, |s, _| s.press.take()) else {
+                    return;
+                };
+                if x - from < -40.0 && index + 1 < stops {
+                    go(index + 1, window, cx);
+                } else if x - from > 40.0 && index > 0 {
+                    go(index - 1, window, cx);
+                }
             }
         };
         let release_out = release.clone();
         let arrow = |name: &'static str, icon: &'static str, to: usize| {
-            let state = state.clone();
+            let go = go.clone();
             Button::new(sub_id(&self.id, name))
                 .icon(icon)
                 .variant(ButtonVariant::Secondary)
                 .size(Size::Sm)
                 .pill()
-                .on_click(move |_, _, cx| update(&state, cx, |s| s.go(to)))
+                .on_click(move |_, window, cx| go(to, window, cx))
         };
         let side = || div().absolute().top(px(self.height / 2.0 - 14.0));
 
         let press = state.clone();
         let hover = state.clone();
+        let keys = go.clone();
+        let ring = crate::components::button::focus_ring(&t);
         let viewport = div()
             .id(sub_id(&self.id, "viewport"))
+            // Once focused, the left and right arrows turn the slides.
+            .tab_index(0)
+            .focus_visible(move |s| s.shadow(ring))
+            .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+                let to = match e.keystroke.key.as_str() {
+                    "left" => (index + stops - 1) % stops,
+                    "right" => (index + 1) % stops,
+                    "home" => 0,
+                    "end" => stops - 1,
+                    _ => return,
+                };
+                keys(to, window, cx);
+                cx.stop_propagation();
+            })
             .relative()
             .w_full()
             .h(px(self.height))
@@ -1329,11 +1400,11 @@ impl RenderOnce for Carousel {
                 let x = f32::from(event.position.x);
                 update(&press, cx, |s| s.press = Some(x));
             })
-            .on_mouse_up(MouseButton::Left, move |event, _, cx| {
-                release(f32::from(event.position.x), cx)
+            .on_mouse_up(MouseButton::Left, move |event, window, cx| {
+                release(f32::from(event.position.x), window, cx)
             })
-            .on_mouse_up_out(MouseButton::Left, move |event, _, cx| {
-                release_out(f32::from(event.position.x), cx)
+            .on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
+                release_out(f32::from(event.position.x), window, cx)
             })
             .on_hover(move |over, _, cx| {
                 let over = *over;
@@ -1343,22 +1414,22 @@ impl RenderOnce for Carousel {
             .child(track.with_spring(
                 sub_id(&self.id, "track"),
                 motion::spring(motion::SMOOTH, index as f32),
-                move |el, v| el.left(px(-v * width)),
+                move |el, v| el.left(px(-v * slide_width)),
             ))
             .child(
                 side()
                     .left(px(8.0))
-                    .child(arrow("prev", "chevron-left", (index + count - 1) % count)),
+                    .child(arrow("prev", "chevron-left", (index + stops - 1) % stops)),
             )
             .child(
                 side()
                     .right(px(8.0))
-                    .child(arrow("next", "chevron-right", (index + 1) % count)),
+                    .child(arrow("next", "chevron-right", (index + 1) % stops)),
             );
 
         let mut dots = div().flex().justify_center().gap(px(6.0));
-        for ix in 0..self.count {
-            let state = state.clone();
+        for ix in 0..stops.min(self.count) {
+            let go = go.clone();
             let color = if ix == index { t.accent } else { t.border_strong };
             dots = dots.child(
                 div()
@@ -1367,7 +1438,7 @@ impl RenderOnce for Carousel {
                     .rounded_full()
                     .bg(color)
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| update(&state, cx, |s| s.go(ix)))
+                    .on_click(move |_, window, cx| go(ix, window, cx))
                     .with_spring(
                         sub_id(&self.id, format_args!("dot-width-{ix}")),
                         motion::spring(motion::SNAPPY, if ix == index { 20.0 } else { 7.0 }),

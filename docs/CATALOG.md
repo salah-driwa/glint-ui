@@ -80,6 +80,12 @@ tree-sitter features), DockLayout (the kit's dock: tabs, splits, resizing, zoom)
 
 `MenuItem` also has `.link(url)` and `.content(..)` rows, and long menus scroll.
 
+## newer pieces
+TitleBar (and `window_border` for Linux), DataGrid (`components/datatable.rs`: virtualised, lazy rows,
+resize, reorder, frozen columns, keyboard), List (`components/list.rs`: virtualised, search, sections),
+SankeyDiagram, Markdown (`components/text.rs`), SplitPanes, dashboard grid, TimeField,
+History (`components/history.rs`: undo and redo)
+
 ## Left out on purpose
 3D globe and model viewers, 3D tilt and card perspective, text on a curve, warped or morphing text,
 webcam and video effects, image distortion, CSS-only utilities, form-state libraries, router links.

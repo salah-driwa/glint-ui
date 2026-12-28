@@ -18,6 +18,8 @@ use gpui::{
     TextAlign, TextRun, fill,
 };
 
+use gpui_kit::component::{chart::SankeyChart, plot::shape::SankeyLink};
+
 use crate::overlay::{TriggerBounds, probe, trigger_bounds};
 use crate::prelude::*;
 use crate::reveal::{Easing, Entrance, Motion, OnView, defaults, on_view};
@@ -493,6 +495,166 @@ fn label_at(
         .ok();
 }
 
+/// Turns a value into what axes, tooltips and value labels show.
+type Format = Rc<dyn Fn(f32) -> String>;
+type TipDraw = Rc<dyn Fn(usize, &mut Window, &mut App) -> AnyElement>;
+
+fn say(format: &Option<Format>, v: f32) -> String {
+    format.as_ref().map_or_else(|| fmt_num(v), |f| f(v))
+}
+
+/// A horizontal line across a chart, at a target or an average.
+#[derive(Clone)]
+struct Reference {
+    value: f32,
+    label: SharedString,
+}
+
+/// A level or upright line of `width` by `height`, broken into dashes when `dashed`.
+fn rule(window: &mut Window, b: Bounds<Pixels>, x: f32, y: f32, width: f32, height: f32, dashed: bool, color: Hsla) {
+    let upright = height > width;
+    let length = if upright { height } else { width };
+    let (dash, skip) = if dashed { (4.0, 4.0) } else { (length, 0.0) };
+    let mut at = 0.0;
+    while at < length && dash > 0.0 {
+        let run = dash.min(length - at);
+        let (dx, dy, w, h) = if upright {
+            (0.0, at, width, run)
+        } else {
+            (at, 0.0, run, height)
+        };
+        let piece = Bounds {
+            origin: pt(b, x + dx, y + dy),
+            size: size(px(w), px(h)),
+        };
+        rect(window, piece, 0.0, color);
+        at += dash + skip;
+    }
+}
+
+/// `fn` items every chart with a value axis has.
+macro_rules! axis_setters {
+    ($chart:ty) => {
+        impl $chart {
+            /// How values read on the axis, in the tooltip and above the marks:
+            /// `.format(|v| format!("{v:.0} ms"))`.
+            pub fn format(mut self, f: impl Fn(f32) -> String + 'static) -> Self {
+                self.format = Some(Rc::new(f));
+                self
+            }
+
+            /// Fix the value axis instead of fitting it to the data.
+            pub fn y_domain(mut self, lo: f32, hi: f32) -> Self {
+                self.domain = Some((lo.min(hi), lo.max(hi)));
+                self
+            }
+
+            /// How many steps the value axis is cut into (4 by default).
+            pub fn ticks(mut self, ticks: usize) -> Self {
+                self.ticks = ticks.max(1);
+                self
+            }
+
+            /// Room for the value labels; widen it for long formatted values.
+            pub fn axis_width(mut self, width: f32) -> Self {
+                self.axis_width = width;
+                self
+            }
+
+            /// Dash the grid lines.
+            pub fn dashed_grid(mut self) -> Self {
+                self.dashed = true;
+                self
+            }
+
+            /// A dashed line at `value` with a name, such as a target. May be given more than once.
+            pub fn reference_line(mut self, value: f32, label: impl Into<SharedString>) -> Self {
+                self.references.push(Reference {
+                    value,
+                    label: label.into(),
+                });
+                self
+            }
+
+            /// Draw the tooltip of the column at this position yourself.
+            pub fn tooltip_content<E: IntoElement>(
+                mut self,
+                f: impl Fn(usize, &mut Window, &mut App) -> E + 'static,
+            ) -> Self {
+                self.tip = Some(Rc::new(move |i, window: &mut Window, cx: &mut App| {
+                    f(i, window, cx).into_any_element()
+                }));
+                self
+            }
+        }
+    };
+}
+
+/// The reference lines and their names.
+fn references(window: &mut Window, cx: &mut App, b: Bounds<Pixels>, scale: Scale, lines: &[Reference], color: Hsla) {
+    let (w, h) = dims(b);
+    for line in lines {
+        if line.value < scale.lo || line.value > scale.hi {
+            continue;
+        }
+        let y = scale.y(line.value, h);
+        rule(window, b, 0.0, y, w, 1.0, true, color);
+        label_at(
+            window,
+            cx,
+            line.label.to_string(),
+            pt(b, w - 2.0, y - 8.0),
+            10.0,
+            1.0,
+            color,
+        );
+    }
+}
+
+/// The box around a tooltip the app drew.
+fn tip_frame(content: AnyElement, t: &Theme) -> Div {
+    div()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(t.border_strong)
+        .bg(t.surface_raised)
+        .shadow(t.shadow_md())
+        .text_size(px(11.0))
+        .child(content)
+}
+
+/// Evenly spaced grid lines.
+fn grid_of(window: &mut Window, b: Bounds<Pixels>, top: f32, color: Hsla, ticks: usize, dashed: bool) {
+    let (w, h) = dims(b);
+    for i in 0..=ticks {
+        let y = top + (h - top - PAD) * i as f32 / ticks as f32;
+        rule(window, b, 0.0, y, w, 1.0, dashed, color);
+    }
+}
+
+fn y_axis_of(scale: Scale, height: f32, t: &Theme, ticks: usize, width: f32, format: &Option<Format>) -> Div {
+    let mut axis = div()
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .text_size(px(10.0))
+        .text_color(t.fg_subtle);
+    for i in 0..=ticks {
+        let f = i as f32 / ticks as f32;
+        axis = axis.child(
+            div()
+                .absolute()
+                .right(px(6.0))
+                .top(px(scale.top + (height - scale.top - PAD) * f - 7.0))
+                .child(say(format, scale.hi - (scale.hi - scale.lo) * f)),
+        );
+    }
+    axis
+}
+
 const GRID_LINES: usize = 4;
 /// Room left above and below the plotted area.
 const PAD: f32 = 8.0;
@@ -744,12 +906,17 @@ fn owned<T: Into<SharedString>>(items: impl IntoIterator<Item = T>) -> Vec<Share
 }
 
 /// The column tooltip shared by the line and bar charts.
-fn column_rows(data: &[Series], colors: &[Hsla], i: usize) -> Vec<(Hsla, SharedString, SharedString)> {
+fn column_rows(
+    data: &[Series],
+    colors: &[Hsla],
+    i: usize,
+    format: &Option<Format>,
+) -> Vec<(Hsla, SharedString, SharedString)> {
     data.iter()
         .enumerate()
         .filter_map(|(s, series)| {
             let v = series.values.get(i)?;
-            Some((colors[s], series.name.clone(), fmt_num(*v).into()))
+            Some((colors[s], series.name.clone(), say(format, *v).into()))
         })
         .collect()
 }
@@ -777,7 +944,16 @@ pub struct LineChart {
     tooltip: bool,
     values: bool,
     fill_opacity: f32,
+    format: Option<Format>,
+    domain: Option<(f32, f32)>,
+    ticks: usize,
+    axis_width: f32,
+    dashed: bool,
+    references: Vec<Reference>,
+    tip: Option<TipDraw>,
 }
+
+axis_setters!(LineChart);
 
 setters!(LineChart {
     height: f32,
@@ -816,6 +992,13 @@ impl LineChart {
             tooltip: true,
             values: false,
             fill_opacity: 0.34,
+            format: None,
+            domain: None,
+            ticks: GRID_LINES,
+            axis_width: 36.0,
+            dashed: false,
+            references: Vec::new(),
+            tip: None,
         }
     }
 
@@ -928,12 +1111,18 @@ impl RenderOnce for LineChart {
             .max()
             .unwrap_or(0)
             .max(self.labels.len());
-        let values = self.series.iter().flat_map(|s| s.values.iter().copied());
-        let range = if self.area {
-            zero_range(values)
-        } else {
-            tight_range(values)
-        };
+        let values = self
+            .series
+            .iter()
+            .flat_map(|s| s.values.iter().copied())
+            .chain(self.references.iter().map(|r| r.value));
+        let range = self.domain.unwrap_or_else(|| {
+            if self.area {
+                zero_range(values)
+            } else {
+                tight_range(values)
+            }
+        });
         let range = tween(
             sub_id(&self.id, "range"),
             vec![range.0, range.1],
@@ -957,6 +1146,8 @@ impl RenderOnce for LineChart {
         let (height, area, curve, stroke) = (self.height, self.area, self.curve, self.stroke);
         let (dots, show_grid, show_values, fill_top) = (self.dots, self.grid, self.values, self.fill_opacity);
         let (grid_color, surface, guide, ink) = (t.border, t.surface, t.border_strong, t.fg);
+        let (format, ticks, dashed, fixed) = (self.format, self.ticks, self.dashed, self.domain.is_some());
+        let (lines, muted) = (self.references, t.fg_muted);
 
         // Dots and values follow their line, one after another.
         let step = (500.0 / count.max(1) as f32).min(55.0);
@@ -969,10 +1160,11 @@ impl RenderOnce for LineChart {
 
         let drawing = {
             let (data, colors) = (data.clone(), colors.clone());
+            let format = format.clone();
             stage(&view, timing, move |beat, b, window, cx| {
                 let (w, h) = dims(b);
                 if show_grid {
-                    grid(window, b, scale.top, grid_color);
+                    grid_of(window, b, scale.top, grid_color, ticks, dashed);
                 }
                 if let Some(i) = column {
                     rect(
@@ -1011,6 +1203,11 @@ impl RenderOnce for LineChart {
                     };
                     let mut mask = b.dilate(px(8.0));
                     mask.size.width = px((w + 16.0) * drawn);
+                    // Nothing is drawn past the ends of a fixed axis.
+                    if fixed {
+                        mask.origin.y = b.origin.y + px(scale.top - stroke);
+                        mask.size.height = px((h - scale.top - PAD + 2.0 * stroke).max(0.0));
+                    }
                     window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                         if area {
                             fill_curve(
@@ -1031,6 +1228,9 @@ impl RenderOnce for LineChart {
                     let line_done = beat.start(s) + how.duration_ms as f32 * 0.75;
                     for (i, p) in points.iter().enumerate() {
                         let pop = beat.pop(line_done + step * i as f32);
+                        if data[s].values[i] < scale.lo || data[s].values[i] > scale.hi {
+                            continue;
+                        }
                         if dots {
                             let r = (stroke * 0.5 + 2.5) * pop;
                             disc(window, *p, r, color);
@@ -1040,7 +1240,7 @@ impl RenderOnce for LineChart {
                             label_at(
                                 window,
                                 cx,
-                                fmt_num(data[s].values[i]),
+                                say(&format, data[s].values[i]),
                                 point(p.x, p.y - px(11.0)),
                                 10.0,
                                 0.5,
@@ -1049,9 +1249,10 @@ impl RenderOnce for LineChart {
                         }
                     }
                 }
+                references(window, cx, b, scale, &lines, muted);
                 if let Some(i) = column {
                     for (s, series) in data.iter().enumerate() {
-                        if let Some(v) = series.values.get(i) {
+                        if let Some(v) = series.values.get(i).filter(|v| (scale.lo..=scale.hi).contains(*v)) {
                             let p = pt(b, fx(i) * w, scale.y(*v, h));
                             let color = colors[s].opacity(strength[s]);
                             disc(window, p, 7.0, color.opacity(0.3 * strength[s]));
@@ -1081,11 +1282,11 @@ impl RenderOnce for LineChart {
         .child(drawing)
         .when_some(column.filter(|_| self.tooltip), |d, i| {
             let title = self.labels.get(i).cloned().unwrap_or_default();
-            d.child(gliding_tooltip(
-                sub_id(&self.id, "tip"),
-                fx(i),
-                tooltip_box(title, column_rows(&data, &colors, i), &t),
-            ))
+            let content = match &self.tip {
+                Some(draw) => tip_frame(draw(i, window, cx), &t),
+                None => tooltip_box(title, column_rows(&data, &colors, i, &format), &t),
+            };
+            d.child(gliding_tooltip(sub_id(&self.id, "tip"), fx(i), content))
         });
 
         div()
@@ -1098,10 +1299,12 @@ impl RenderOnce for LineChart {
             .child(
                 div()
                     .flex()
-                    .when(self.axis, |d| d.child(y_axis(scale, height, &t)))
+                    .when(self.axis, |d| {
+                        d.child(y_axis_of(scale, height, &t, ticks, self.axis_width, &format))
+                    })
                     .child(area_box),
             )
-            .when(self.axis, |d| d.child(x_axis(&self.labels, 36.0, &t)))
+            .when(self.axis, |d| d.child(x_axis(&self.labels, self.axis_width, &t)))
             .when(self.legend && n > 1, |d| {
                 let items = data
                     .iter()
@@ -1135,7 +1338,20 @@ pub struct BarChart {
     legend: bool,
     tooltip: bool,
     values: bool,
+    horizontal: bool,
+    color_by: Option<ColorBy>,
+    format: Option<Format>,
+    domain: Option<(f32, f32)>,
+    ticks: usize,
+    axis_width: f32,
+    dashed: bool,
+    references: Vec<Reference>,
+    tip: Option<TipDraw>,
 }
+
+axis_setters!(BarChart);
+
+type ColorBy = Rc<dyn Fn(usize, usize, f32) -> Option<Hsla>>;
 
 /// A [`BarChart`] with its series piled up.
 pub struct StackedBar;
@@ -1182,16 +1398,44 @@ impl BarChart {
             legend: true,
             tooltip: true,
             values: false,
+            horizontal: false,
+            color_by: None,
+            format: None,
+            domain: None,
+            ticks: GRID_LINES,
+            axis_width: 36.0,
+            dashed: false,
+            references: Vec::new(),
+            tip: None,
         }
     }
 
+    /// The names under the columns.
     pub fn labels<T: Into<SharedString>>(mut self, labels: impl IntoIterator<Item = T>) -> Self {
         self.labels = owned(labels);
         self
     }
 
+    /// Add a series: one bar in every column.
     pub fn series(mut self, series: Series) -> Self {
         self.series.push(series);
+        self
+    }
+
+    /// Run the bars sideways, with the labels down the left. Good for long names; give
+    /// [`BarChart::axis_width`] enough room for them (the default is 90 here).
+    pub fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        if self.axis_width == 36.0 {
+            self.axis_width = 90.0;
+        }
+        self
+    }
+
+    /// Colour single bars: called with the series, the column and the value; `None` keeps the
+    /// series colour.
+    pub fn color_by(mut self, f: impl Fn(usize, usize, f32) -> Option<Hsla> + 'static) -> Self {
+        self.color_by = Some(Rc::new(f));
         self
     }
 }
@@ -1212,18 +1456,22 @@ impl RenderOnce for BarChart {
             .unwrap_or(0)
             .max(self.labels.len());
         let stacked = self.stacked;
-        let range = if stacked {
-            // Stacks only add up positive values.
-            zero_range((0..count).map(|i| {
-                self.series
-                    .iter()
-                    .filter_map(|s| s.values.get(i))
-                    .map(|v| v.max(0.0))
-                    .sum()
-            }))
-        } else {
-            zero_range(self.series.iter().flat_map(|s| s.values.iter().copied()))
-        };
+        let marks = self.references.iter().map(|r| r.value);
+        let range = self.domain.unwrap_or_else(|| {
+            if stacked {
+                // Stacks only add up positive values.
+                let sums = (0..count).map(|i| {
+                    self.series
+                        .iter()
+                        .filter_map(|s| s.values.get(i))
+                        .map(|v| v.max(0.0))
+                        .sum()
+                });
+                zero_range(sums.chain(marks))
+            } else {
+                zero_range(self.series.iter().flat_map(|s| s.values.iter().copied()).chain(marks))
+            }
+        });
         let range = tween(
             sub_id(&self.id, "range"),
             vec![range.0, range.1],
@@ -1246,29 +1494,43 @@ impl RenderOnce for BarChart {
         let (radius, gap, group_width) = (self.radius, self.gap, self.group_width);
         let (show_grid, show_values) = (self.grid, self.values);
         let (grid_color, shade, ink) = (t.border, t.fg.opacity(0.06), t.fg);
+        let (format, ticks, dashed) = (self.format, self.ticks, self.dashed);
+        let (lines, muted) = (self.references, t.fg_muted);
+        let (color_by, sideways) = (self.color_by, self.horizontal);
 
         let drawing = {
             let (data, colors) = (data.clone(), colors.clone());
+            let format = format.clone();
             let lag = 70.0 * n.saturating_sub(1) as f32;
             stage(
                 &view,
                 Timing::new(how, count).tail(lag),
                 move |beat, b, window, cx| {
                     let (w, h) = dims(b);
-                    if show_grid {
-                        grid(window, b, scale.top, grid_color);
+                    // Along the values, and the start of them: up from the bottom, or right.
+                    let span = (scale.hi - scale.lo).max(0.0001);
+                    let across = |v: f32| (v - scale.lo) / span * (w - PAD);
+                    let base = 0f32.clamp(scale.lo, scale.hi);
+                    if show_grid && sideways {
+                        for i in 0..=ticks {
+                            let x = (w - PAD) * i as f32 / ticks as f32;
+                            rule(window, b, x, 0.0, 1.0, h, dashed, grid_color);
+                        }
+                    } else if show_grid {
+                        grid_of(window, b, scale.top, grid_color, ticks, dashed);
                     }
-                    let column = w / count.max(1) as f32;
+                    // The room along the labels, shared by the columns (or rows).
+                    let column = if sideways { h } else { w } / count.max(1) as f32;
                     if let Some(i) = hovered {
-                        rect(
-                            window,
-                            Bounds {
-                                origin: pt(b, column * i as f32 + 2.0, scale.top),
-                                size: size(px(column - 4.0), px(h - scale.top - PAD)),
-                            },
-                            6.0,
-                            shade,
-                        );
+                        let (origin, extent) = if sideways {
+                            (pt(b, 0.0, column * i as f32 + 1.0), size(px(w), px(column - 2.0)))
+                        } else {
+                            (
+                                pt(b, column * i as f32 + 2.0, scale.top),
+                                size(px(column - 4.0), px(h - scale.top - PAD)),
+                            )
+                        };
+                        rect(window, Bounds { origin, size: extent }, 6.0, shade);
                     }
                     let group = column * group_width.clamp(0.05, 1.0);
                     let lanes = if stacked { 1 } else { data.len().max(1) };
@@ -1301,49 +1563,160 @@ impl RenderOnce for BarChart {
                             } else {
                                 (0.0, v, left + (bar + gap) * s as f32)
                             };
-                            let top = scale.y(from.max(to) * grow, h);
-                            let mut bottom = scale.y(from.min(to) * grow, h);
-                            if stacked && from > 0.0 {
-                                bottom -= gap.min((bottom - top).max(0.0));
-                            }
+                            // Grow out of the baseline, and stop at the ends of the axis.
+                            let at = |v: f32| base + (v.clamp(scale.lo, scale.hi) - base) * grow;
+                            let (low, high) = (at(from.min(to)), at(from.max(to)));
                             let alpha = beat.alpha(i) * by_series[s] * by_column[i].max(0.45);
+                            let own = color_by.as_ref().and_then(|f| f(s, i, v));
+                            let color = own.unwrap_or(colors[s]).opacity(alpha);
+                            let cut = stacked && from > 0.0;
+                            let (origin, extent, length, label, align) = if sideways {
+                                let mut left_edge = across(low);
+                                let right_edge = across(high);
+                                if cut {
+                                    left_edge += gap.min((right_edge - left_edge).max(0.0));
+                                }
+                                let length = (right_edge - left_edge).max(0.0);
+                                (
+                                    pt(b, left_edge, x),
+                                    size(px(length), px(bar)),
+                                    length,
+                                    pt(b, right_edge + 4.0, x + bar / 2.0),
+                                    0.0,
+                                )
+                            } else {
+                                let top = scale.y(high, h);
+                                let mut bottom = scale.y(low, h);
+                                if cut {
+                                    bottom -= gap.min((bottom - top).max(0.0));
+                                }
+                                let length = (bottom - top).max(0.0);
+                                (
+                                    pt(b, x, top),
+                                    size(px(bar), px(length)),
+                                    length,
+                                    pt(b, x + bar / 2.0, top - 9.0),
+                                    0.5,
+                                )
+                            };
                             rect(
                                 window,
-                                Bounds {
-                                    origin: pt(b, x, top),
-                                    size: size(px(bar), px((bottom - top).max(0.0))),
-                                },
-                                radius.min(bar / 2.0).min((bottom - top) / 2.0).max(0.0),
-                                colors[s].opacity(alpha),
+                                Bounds { origin, size: extent },
+                                radius.min(bar / 2.0).min(length / 2.0).max(0.0),
+                                color,
                             );
                             if show_values && !stacked {
                                 label_at(
                                     window,
                                     cx,
-                                    fmt_num(v * grow.clamp(0.0, 1.0)),
-                                    pt(b, x + bar / 2.0, top - 9.0),
+                                    say(&format, v * grow.clamp(0.0, 1.0)),
+                                    label,
                                     10.0,
-                                    0.5,
+                                    align,
                                     ink.opacity(alpha * beat.item(i).clamp(0.0, 1.0)),
                                 );
                             }
                         }
                         if show_values && stacked {
                             let grow = grown(0);
+                            let (label, align) = if sideways {
+                                (pt(b, across(total * grow) + 4.0, left + bar / 2.0), 0.0)
+                            } else {
+                                (pt(b, left + bar / 2.0, scale.y(total * grow, h) - 9.0), 0.5)
+                            };
                             label_at(
                                 window,
                                 cx,
-                                fmt_num(total * grow.clamp(0.0, 1.0)),
-                                pt(b, left + bar / 2.0, scale.y(total * grow, h) - 9.0),
+                                say(&format, total * grow.clamp(0.0, 1.0)),
+                                label,
                                 10.0,
-                                0.5,
+                                align,
                                 ink.opacity(by_column[i] * beat.item(i).clamp(0.0, 1.0)),
                             );
                         }
                     }
+                    if sideways {
+                        for line in lines.iter().filter(|l| (scale.lo..=scale.hi).contains(&l.value)) {
+                            let x = across(line.value);
+                            rule(window, b, x, 0.0, 1.0, h, true, muted);
+                            label_at(window, cx, line.label.to_string(), pt(b, x + 4.0, 7.0), 10.0, 0.0, muted);
+                        }
+                    } else {
+                        references(window, cx, b, scale, &lines, muted);
+                    }
                 },
             )
         };
+
+        if sideways {
+            let area_box = plot(&self.id, &store, &hover, move |_, y, _, h| column_at(y, h, count))
+                .flex_1()
+                .h(px(height))
+                .child(drawing)
+                .when_some(hovered.filter(|_| self.tooltip), |d, i| {
+                    let title = self.labels.get(i).cloned().unwrap_or_default();
+                    let content = match &self.tip {
+                        Some(draw) => tip_frame(draw(i, window, cx), &t),
+                        None => tooltip_box(title, column_rows(&data, &colors, i, &format), &t),
+                    };
+                    let row = height / count.max(1) as f32;
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(px(PAD))
+                            .top(px((row * i as f32).min((height - 60.0).max(0.0))))
+                            .child(content),
+                    )
+                });
+            let names = div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(self.axis_width))
+                .h(px(height))
+                .pr(px(8.0))
+                .text_size(px(11.0))
+                .text_color(t.fg_muted)
+                .children((0..count).map(|i| {
+                    let name = self.labels.get(i).cloned().unwrap_or_default();
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(div().truncate().child(name))
+                }));
+            let steps = (0..=ticks).map(|i| {
+                let f = i as f32 / ticks as f32;
+                say(&format, scale.lo + (scale.hi - scale.lo) * f)
+            });
+            let below = div()
+                .flex()
+                .justify_between()
+                .pl(px(self.axis_width))
+                .text_size(px(10.0))
+                .text_color(t.fg_subtle)
+                .children(steps.map(|text| div().child(text)));
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(8.0))
+                .child(view.probe())
+                .child(div().flex().when(self.axis, |d| d.child(names)).child(area_box))
+                .when(self.axis, |d| d.child(below))
+                .when(self.legend && n > 1, |d| {
+                    let items = data
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (colors[i], s.name.clone()))
+                        .collect();
+                    d.child(legend(&self.id, items, &focus, &t))
+                })
+                .into_any_element();
+        }
 
         let area_box = plot(&self.id, &store, &hover, move |x, _, w, _| column_at(x, w, count))
             .flex_1()
@@ -1351,10 +1724,14 @@ impl RenderOnce for BarChart {
             .child(drawing)
             .when_some(hovered.filter(|_| self.tooltip), |d, i| {
                 let title = self.labels.get(i).cloned().unwrap_or_default();
+                let content = match &self.tip {
+                    Some(draw) => tip_frame(draw(i, window, cx), &t),
+                    None => tooltip_box(title, column_rows(&data, &colors, i, &format), &t),
+                };
                 d.child(gliding_tooltip(
                     sub_id(&self.id, "tip"),
                     (i as f32 + 0.5) / count as f32,
-                    tooltip_box(title, column_rows(&data, &colors, i), &t),
+                    content,
                 ))
             });
 
@@ -1368,10 +1745,12 @@ impl RenderOnce for BarChart {
             .child(
                 div()
                     .flex()
-                    .when(self.axis, |d| d.child(y_axis(scale, height, &t)))
+                    .when(self.axis, |d| {
+                        d.child(y_axis_of(scale, height, &t, ticks, self.axis_width, &format))
+                    })
                     .child(area_box),
             )
-            .when(self.axis, |d| d.child(x_axis(&self.labels, 36.0, &t)))
+            .when(self.axis, |d| d.child(x_axis(&self.labels, self.axis_width, &t)))
             .when(self.legend && n > 1, |d| {
                 let items = data
                     .iter()
@@ -1380,6 +1759,7 @@ impl RenderOnce for BarChart {
                     .collect();
                 d.child(legend(&self.id, items, &focus, &t))
             })
+            .into_any_element()
     }
 }
 
@@ -1395,6 +1775,7 @@ pub struct BarsList {
     radius: f32,
     gap: f32,
     values: bool,
+    format: Option<Format>,
 }
 
 setters!(BarsList {
@@ -1418,9 +1799,17 @@ impl BarsList {
             radius: 6.0,
             gap: 6.0,
             values: true,
+            format: None,
         }
     }
 
+    /// How values read beside the bars.
+    pub fn format(mut self, f: impl Fn(f32) -> String + 'static) -> Self {
+        self.format = Some(Rc::new(f));
+        self
+    }
+
+    /// Add a bar.
     pub fn item(mut self, label: impl Into<SharedString>, value: f32) -> Self {
         self.items.push((label.into(), value));
         self
@@ -1463,6 +1852,7 @@ impl RenderOnce for BarsList {
                 let strength = strength[i];
                 let shown = view.shown;
                 let focus = focus.clone();
+                let format = self.format.clone();
                 div()
                     .id(sub_id(&self.id, format!("row-{i}")))
                     .opacity(0.4 + 0.6 * strength)
@@ -1518,7 +1908,10 @@ impl RenderOnce for BarsList {
                                             .flex()
                                             .justify_end()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(fmt_num((value * grow.clamp(0.0, 1.0)).round())),
+                                            .child(match &format {
+                                                Some(f) => f(value * grow.clamp(0.0, 1.0)),
+                                                None => fmt_num((value * grow.clamp(0.0, 1.0)).round()),
+                                            }),
                                     )
                                 })
                         },
@@ -1566,6 +1959,12 @@ pub struct DonutChart {
     legend: bool,
     tooltip: bool,
     values: bool,
+    /// Where the first slice starts and how far round they go, in degrees.
+    start: f32,
+    sweep: f32,
+    own_colors: Vec<(usize, Hsla)>,
+    format: Option<Format>,
+    on_select: Option<ValueHandler<usize>>,
 }
 
 /// A [`DonutChart`] without the hole.
@@ -1602,11 +2001,47 @@ impl DonutChart {
             legend: true,
             tooltip: true,
             values: false,
+            start: 0.0,
+            sweep: 360.0,
+            own_colors: Vec::new(),
+            format: None,
+            on_select: None,
         }
     }
 
+    /// Add a part.
     pub fn slice(mut self, label: impl Into<SharedString>, value: f32) -> Self {
         self.slices.push((label.into(), value.max(0.0)));
+        self
+    }
+
+    /// Add a part in a colour of its own.
+    pub fn colored_slice(mut self, label: impl Into<SharedString>, value: f32, color: Hsla) -> Self {
+        self.own_colors.push((self.slices.len(), color));
+        self.slice(label, value)
+    }
+
+    /// Where the slices start, in degrees clockwise from the top.
+    pub fn start_angle(mut self, degrees: f32) -> Self {
+        self.start = degrees;
+        self
+    }
+
+    /// How far round the slices go: 180 with a start of -90 makes a half donut.
+    pub fn sweep(mut self, degrees: f32) -> Self {
+        self.sweep = degrees.clamp(1.0, 360.0);
+        self
+    }
+
+    /// How values read in the middle and in the tooltip.
+    pub fn format(mut self, f: impl Fn(f32) -> String + 'static) -> Self {
+        self.format = Some(Rc::new(f));
+        self
+    }
+
+    /// Called with the position of the slice that is clicked.
+    pub fn on_select(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(f));
         self
     }
 
@@ -1653,18 +2088,25 @@ impl RenderOnce for DonutChart {
         );
         let sum: f32 = values.iter().sum();
         let total = sum.max(0.0001);
-        let mut at = 0.0;
+        let (first, round) = (self.start.to_radians(), self.sweep.to_radians());
+        let mut at = first;
         let angles: Rc<Vec<(f32, f32)>> = Rc::new(
             values
                 .iter()
                 .map(|v| {
                     let from = at;
-                    at += v.max(0.0) / total * TAU;
+                    at += v.max(0.0) / total * round;
                     (from, at)
                 })
                 .collect(),
         );
-        let colors: Vec<Hsla> = (0..n).map(|i| palette(&self.colors, i, &t)).collect();
+        let colors: Vec<Hsla> = (0..n)
+            .map(|i| {
+                let own = self.own_colors.iter().find(|c| c.0 == i).map(|c| c.1);
+                own.unwrap_or_else(|| palette(&self.colors, i, &t))
+            })
+            .collect();
+        let format = self.format;
         let (diameter, hole, gap, show_values) = (self.diameter, self.hole, self.gap, self.values);
         let outer = (diameter / 2.0 - 8.0 - gap).max(4.0);
         let label_color = t.accent_fg;
@@ -1677,7 +2119,7 @@ impl RenderOnce for DonutChart {
             let (values, strength) = (values.clone(), strength.clone());
             stage(&view, timing, move |beat, b, window, cx| {
                 let c = b.center();
-                let swept = beat.grow(0).clamp(0.0, 1.0) * TAU;
+                let swept = first + beat.grow(0).clamp(0.0, 1.0) * round;
                 let apart =
                     motion::ease_out_back(beat.raw(beat.start(0) + how.duration_ms as f32 * 0.7, 320.0));
                 // The sweep turns into place as it opens.
@@ -1726,10 +2168,18 @@ impl RenderOnce for DonutChart {
             if dist < outer * hole || dist > outer + 8.0 {
                 return None;
             }
-            let angle = dx.atan2(-dy).rem_euclid(TAU);
+            let angle = first + (dx.atan2(-dy) - first).rem_euclid(TAU);
             pick_angles
                 .iter()
                 .position(|(from, to)| angle >= *from && angle < *to)
+        })
+        .when_some(self.on_select, |d, f| {
+            let hover = hover.clone();
+            d.cursor_pointer().on_click(move |_, window, cx| {
+                if let Some(i) = *hover.read(cx) {
+                    f(&i, window, cx);
+                }
+            })
         })
         .flex_none()
         .size(px(diameter))
@@ -1753,7 +2203,10 @@ impl RenderOnce for DonutChart {
                         div()
                             .text_size(px(diameter * 0.13))
                             .font_weight(FontWeight::BOLD)
-                            .child(fmt_num(value.round())),
+                            .child(match &format {
+                                Some(f) => f(value),
+                                None => fmt_num(value.round()),
+                            }),
                     )
                     .child(div().text_size(px(11.0)).text_color(t.fg_muted).child(label)),
             )
@@ -1764,7 +2217,10 @@ impl RenderOnce for DonutChart {
             let rows = vec![(
                 colors[i],
                 format!("{:.0}%", values[i] / total * 100.0).into(),
-                fmt_num(values[i].round()).into(),
+                match &format {
+                    Some(f) => f(values[i]).into(),
+                    None => fmt_num(values[i].round()).into(),
+                },
             )];
             d.child(
                 div()
@@ -2010,7 +2466,7 @@ impl RenderOnce for RadarChart {
             d.child(gliding_tooltip(
                 sub_id(&self.id, "tip"),
                 x,
-                tooltip_box(self.axes[i].clone(), column_rows(&data, &colors, i), &t),
+                tooltip_box(self.axes[i].clone(), column_rows(&data, &colors, i, &None), &t),
             ))
         });
 
@@ -3329,5 +3785,112 @@ impl RenderOnce for Treemap {
             .child(view.probe())
             .child(probe(&store))
             .child(drawing)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sankey
+// ---------------------------------------------------------------------------
+
+/// Flows between named nodes, as wide as they are large. Hovering names a node or a flow.
+///
+/// Layout, drawing and hover are `gpui-component`'s `SankeyChart` (Apache-2.0), in the Glint
+/// palette.
+#[derive(IntoElement)]
+pub struct SankeyDiagram {
+    id: ElementId,
+    nodes: Vec<SharedString>,
+    links: Vec<(usize, usize, f64)>,
+    colors: Vec<Hsla>,
+    height: f32,
+    node_width: f32,
+    node_padding: f32,
+    format: Option<Format>,
+}
+
+impl SankeyDiagram {
+    /// An empty diagram.
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        SankeyDiagram {
+            id: id.into(),
+            nodes: Vec::new(),
+            links: Vec::new(),
+            colors: Vec::new(),
+            height: 260.0,
+            node_width: 12.0,
+            node_padding: 16.0,
+            format: None,
+        }
+    }
+
+    /// A flow of `value` from one named node to another. Nodes appear as they are first
+    /// named. Flows must not run in a circle.
+    pub fn link(mut self, from: impl Into<SharedString>, to: impl Into<SharedString>, value: f32) -> Self {
+        let mut node = |name: SharedString| match self.nodes.iter().position(|n| *n == name) {
+            Some(at) => at,
+            None => {
+                self.nodes.push(name);
+                self.nodes.len() - 1
+            }
+        };
+        let (from, to) = (node(from.into()), node(to.into()));
+        if from != to && value > 0.0 {
+            self.links.push((from, to, value as f64));
+        }
+        self
+    }
+
+    /// Node colours, taken in turn.
+    pub fn colors(mut self, colors: impl IntoIterator<Item = Hsla>) -> Self {
+        self.colors = colors.into_iter().collect();
+        self
+    }
+
+    /// Height of the diagram.
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// Width of the node bars.
+    pub fn node_width(mut self, width: f32) -> Self {
+        self.node_width = width;
+        self
+    }
+
+    /// Room between the nodes of a column.
+    pub fn node_padding(mut self, padding: f32) -> Self {
+        self.node_padding = padding;
+        self
+    }
+
+    /// How a node's total reads above its name.
+    pub fn format(mut self, f: impl Fn(f32) -> String + 'static) -> Self {
+        self.format = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for SankeyDiagram {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let nodes: Vec<(SharedString, Hsla)> = self
+            .nodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| (name, palette(&self.colors, i, &t)))
+            .collect();
+        let format = self.format;
+        let links = self.links.into_iter().map(|(a, b, v)| SankeyLink::new(a, b, v));
+        let chart = SankeyChart::new(nodes, links)
+            .id(self.id)
+            .node_width(self.node_width)
+            .node_padding(self.node_padding)
+            .node_corner_radius(px(3.0))
+            .node_color(|n: &(SharedString, Hsla)| n.1)
+            .node_label(|n: &(SharedString, Hsla)| n.0.clone())
+            .value_label(move |_, v| say(&format, v as f32).into())
+            .tooltip_name(|n: &(SharedString, Hsla)| n.0.clone());
+        div().w_full().h(px(self.height)).child(chart)
     }
 }

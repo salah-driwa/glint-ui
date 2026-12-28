@@ -9,9 +9,11 @@ use gpui_kit::component::dock::{
 };
 use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, MoveDown, MoveUp};
 
+pub use gpui_kit::component::{WindowBorder, window_border};
+
 use crate::components::{
     button::{Button, ButtonVariant, Size},
-    inputs::{bridge, read_line},
+    inputs::{bridge, follow, mini, read_line},
     overlays::Tooltip,
 };
 use crate::input::{Input, InputState};
@@ -821,6 +823,9 @@ pub struct SettingRow {
     title: SharedString,
     description: Option<SharedString>,
     control: AnyElement,
+    group: Option<SharedString>,
+    disabled: bool,
+    reset: Option<(bool, Handler)>,
 }
 
 impl SettingRow {
@@ -829,7 +834,28 @@ impl SettingRow {
             title: title.into(),
             description: None,
             control: control.into_any_element(),
+            group: None,
+            disabled: false,
+            reset: None,
         }
+    }
+
+    /// Put under a heading within its page. Keep the rows of one group next to each other.
+    pub fn group(mut self, group: impl Into<SharedString>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// Greyed out; its control does not take clicks.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// While `modified`, a button offers to go back to the default; `f` does that.
+    pub fn on_reset(mut self, modified: bool, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.reset = Some((modified, Rc::new(f)));
+        self
     }
 
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
@@ -850,6 +876,9 @@ pub struct Settings {
     id: ElementId,
     pages: Vec<SettingsPage>,
     height: f32,
+    search: bool,
+    selected: Option<usize>,
+    on_select: Option<ValueHandler<usize>>,
 }
 
 impl Settings {
@@ -858,7 +887,28 @@ impl Settings {
             id: id.into(),
             pages: Vec::new(),
             height: 320.0,
+            search: false,
+            selected: None,
+            on_select: None,
         }
+    }
+
+    /// A box above the page list that finds rows on every page by title or description.
+    pub fn searchable(mut self) -> Self {
+        self.search = true;
+        self
+    }
+
+    /// The page on show, decided by the app; pair it with [`Self::on_select`].
+    pub fn selected(mut self, page: usize) -> Self {
+        self.selected = Some(page);
+        self
+    }
+
+    /// A page was clicked.
+    pub fn on_select(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(f));
+        self
     }
 
     pub fn page(
@@ -881,12 +931,96 @@ impl Settings {
     }
 }
 
+/// The rows of one page, under their group headings.
+fn setting_rows(id: &ElementId, page: usize, rows: Vec<SettingRow>, t: &Theme) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    let mut group = None;
+    for (ix, row) in rows.into_iter().enumerate() {
+        if row.group != group {
+            group = row.group.clone();
+            if let Some(name) = row.group {
+                out.push(
+                    div()
+                        .pt(px(12.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.fg_muted)
+                        .child(name)
+                        .into_any_element(),
+                );
+            }
+        }
+        let reset = row.reset.filter(|(modified, _)| *modified && !row.disabled);
+        let reset = reset.map(|(_, f)| {
+            mini(
+                sub_id(id, format!("reset-{page}-{ix}")),
+                "undo-2",
+                t,
+                move |window, cx| f(window, cx),
+            )
+        });
+        out.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(t.border)
+                .when(row.disabled, |d| d.opacity(0.45))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_color(t.fg).child(row.title))
+                        .when_some(row.description, |d, text| {
+                            d.child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(text))
+                        }),
+                )
+                .children(reset)
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(row.control)
+                        // A cover that takes the clicks meant for the control.
+                        .when(row.disabled, |d| {
+                            d.child(div().absolute().top_0().left_0().size_full().occlude())
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
+    out
+}
+
+fn setting_title(t: &Theme, title: SharedString) -> gpui::Div {
+    div()
+        .text_size(px(15.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.fg)
+        .child(title)
+}
+
 impl RenderOnce for Settings {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let id = self.id;
         let selected = keyed(sub_id(&id, "page"), window, cx, || 0usize);
-        let at = (*selected.read(cx)).min(self.pages.len().saturating_sub(1));
+        let at = self
+            .selected
+            .unwrap_or_else(|| *selected.read(cx))
+            .min(self.pages.len().saturating_sub(1));
+        let search = self.search.then(|| {
+            let state = crate::input::text_state(sub_id(&id, "search"), "Search...", window, cx);
+            // The bridge repaints as the text changes.
+            bridge(sub_id(&id, "search-events"), &state, read_line, window, cx);
+            state
+        });
+        let query = search
+            .as_ref()
+            .map_or_else(String::new, |s| s.read(cx).value().trim().to_lowercase());
         let mut nav = div()
             .flex()
             .flex_col()
@@ -895,12 +1029,21 @@ impl RenderOnce for Settings {
             .w(px(150.0))
             .p(px(8.0))
             .border_r_1()
-            .border_color(t.border);
-        let mut shown = None;
+            .border_color(t.border)
+            .children(search.as_ref().map(|state| {
+                div()
+                    .mb(px(4.0))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(Input::new(state).appearance(false).bordered(false))
+            }));
+        let mut shown = Vec::new();
+        let on_select = self.on_select;
         for (ix, page) in self.pages.into_iter().enumerate() {
-            let on = ix == at;
+            let on = ix == at && query.is_empty();
             let selected = selected.clone();
             let ink = if on { t.accent } else { t.fg_muted };
+            let (search, on_select) = (search.clone(), on_select.clone());
             nav = nav.child(
                 div()
                     .id(sub_id(&id, format!("nav-{ix}")))
@@ -916,48 +1059,55 @@ impl RenderOnce for Settings {
                     .when(!on, |d| d.hover(|s| s.bg(t.surface_raised)))
                     .child(Icon::new(page.icon).size(14.0).color(ink))
                     .child(page.title.clone())
-                    .on_click(move |_, _, cx| update(&selected, cx, |s| *s = ix)),
+                    .on_click(move |_, window, cx| {
+                        if let Some(search) = &search {
+                            search.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        update(&selected, cx, |s| *s = ix);
+                        if let Some(f) = &on_select {
+                            f(&ix, window, cx);
+                        }
+                    }),
             );
-            if on {
-                shown = Some((page.title, page.rows));
+            if query.is_empty() {
+                if on {
+                    shown.push((ix, page.title, page.rows));
+                }
+                continue;
+            }
+            let has = |text: &SharedString| text.to_lowercase().contains(&query);
+            let found: Vec<SettingRow> = page
+                .rows
+                .into_iter()
+                .filter(|row| has(&row.title) || row.description.as_ref().is_some_and(has))
+                .collect();
+            if !found.is_empty() {
+                shown.push((ix, page.title, found));
             }
         }
-        let body = shown.map(|(title, rows)| {
-            let rows = rows.into_iter().map(|row| {
+        let nothing = shown.is_empty() && !query.is_empty();
+        let sections: Vec<gpui::Div> = shown
+            .into_iter()
+            .map(|(page, title, rows)| {
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .py(px(10.0))
-                    .border_b_1()
-                    .border_color(t.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_color(t.fg).child(row.title))
-                            .when_some(row.description, |d, text| {
-                                d.child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(text))
-                            }),
-                    )
-                    .child(div().flex_none().child(row.control))
-            });
-            motion::enter(
-                sub_id(&id, format!("body-{at}")),
-                (0.0, 8.0),
-                motion::BASE,
-                div()
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.fg)
-                            .child(title),
-                    )
-                    .children(rows),
-            )
-        });
+                    .pb(px(8.0))
+                    .child(setting_title(&t, title))
+                    .children(setting_rows(&id, page, rows, &t))
+            })
+            .collect();
+        let key = if query.is_empty() {
+            format!("body-{at}")
+        } else {
+            "body-found".to_string()
+        };
+        let body = motion::enter(
+            sub_id(&id, key),
+            (0.0, 8.0),
+            motion::BASE,
+            div().children(sections).when(nothing, |d| {
+                d.child(div().text_color(t.fg_subtle).child("No settings match"))
+            }),
+        );
         div()
             .flex()
             .w_full()
@@ -976,7 +1126,7 @@ impl RenderOnce for Settings {
                     .min_w_0()
                     .p(px(14.0))
                     .overflow_y_scroll()
-                    .children(body),
+                    .child(body),
             )
     }
 }
@@ -1183,6 +1333,13 @@ pub struct CodeEditor {
     language: SharedString,
     title: Option<SharedString>,
     height: f32,
+    controlled: Option<SharedString>,
+    readonly: bool,
+    disabled: bool,
+    line_numbers: bool,
+    soft_wrap: bool,
+    state: Option<Entity<EditorState>>,
+    on_change: Option<ValueHandler<SharedString>>,
 }
 
 impl CodeEditor {
@@ -1193,7 +1350,57 @@ impl CodeEditor {
             language: "text".into(),
             title: None,
             height: 240.0,
+            controlled: None,
+            readonly: false,
+            disabled: false,
+            line_numbers: true,
+            soft_wrap: true,
+            state: None,
+            on_change: None,
         }
+    }
+
+    /// Set from the app: the editor takes this text whenever it changes between renders.
+    pub fn value(mut self, value: impl Into<SharedString>) -> Self {
+        self.controlled = Some(value.into());
+        self
+    }
+
+    /// The text can be selected and copied but not edited.
+    pub fn readonly(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
+        self
+    }
+
+    /// Greyed out and not editable.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Numbers beside the lines; on unless turned off.
+    pub fn line_numbers(mut self, line_numbers: bool) -> Self {
+        self.line_numbers = line_numbers;
+        self
+    }
+
+    /// Long lines continue on the next row; on unless turned off.
+    pub fn soft_wrap(mut self, soft_wrap: bool) -> Self {
+        self.soft_wrap = soft_wrap;
+        self
+    }
+
+    /// Use a state the app made with `EditorState::new`, to read the text, move the
+    /// cursor or add diagnostics. Its language and starting text are its own.
+    pub fn state(mut self, state: &Entity<EditorState>) -> Self {
+        self.state = Some(state.clone());
+        self
+    }
+
+    /// The text was edited.
+    pub fn on_change(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(f));
+        self
     }
 
     /// The text it starts with.
@@ -1221,12 +1428,45 @@ impl CodeEditor {
 impl RenderOnce for CodeEditor {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
-        let (value, language) = (self.value, self.language);
-        let state = window.use_keyed_state(sub_id(&self.id, "editor"), cx, move |window, cx| {
-            EditorState::new(window, cx)
-                .language(language)
-                .default_value(value)
-        });
+        let (value, language) = (
+            self.controlled.clone().unwrap_or(self.value),
+            self.language,
+        );
+        let state = match self.state {
+            Some(state) => state,
+            None => window.use_keyed_state(sub_id(&self.id, "editor"), cx, move |window, cx| {
+                EditorState::new(window, cx)
+                    .language(language)
+                    .default_value(value)
+            }),
+        };
+        if let Some(text) = follow(sub_id(&self.id, "value"), &self.controlled, window, cx)
+            && state.read(cx).value() != text
+        {
+            state.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
+        // What the state was last told; a new one numbers and wraps its lines.
+        let shown = keyed(sub_id(&self.id, "shown"), window, cx, || (true, true));
+        let (numbered, wrapped) = *shown.read(cx);
+        let (line_numbers, soft_wrap) = (self.line_numbers, self.soft_wrap);
+        if (numbered, wrapped) != (line_numbers, soft_wrap) {
+            shown.update(cx, |s, _| *s = (line_numbers, soft_wrap));
+            state.update(cx, |s, cx| {
+                s.set_line_number(line_numbers, window, cx);
+                if wrapped != soft_wrap {
+                    s.set_soft_wrap(soft_wrap, window, cx);
+                }
+            });
+        }
+        let events = bridge(
+            sub_id(&self.id, format!("events-{}", state.entity_id())),
+            &state,
+            |s: &EditorState| s.value(),
+            window,
+            cx,
+        );
+        let change = self.on_change;
+        events.update(cx, |b, _| b.change = change);
         let lines = state.read(cx).value().lines().count();
         div()
             .flex()
@@ -1257,7 +1497,14 @@ impl RenderOnce for CodeEditor {
                     .font_family(t.mono_family.clone())
                     .text_size(px(12.0))
                     .h(px(self.height))
-                    .child(Editor::new(&state).appearance(false).h_full()),
+                    .when(self.disabled, |d| d.opacity(0.5))
+                    .child(
+                        Editor::new(&state)
+                            .appearance(false)
+                            .readonly(self.readonly)
+                            .disabled(self.disabled)
+                            .h_full(),
+                    ),
             )
     }
 }
@@ -1436,3 +1683,114 @@ impl RenderOnce for DockLayout {
             .child(dock.read(cx).area.clone())
     }
 }
+
+// ---------------------------------------------------------------------------
+// TitleBar
+// ---------------------------------------------------------------------------
+
+/// The window's own title bar, with minimise, maximise and close, built on the
+/// `gpui-component` title bar. Open the window with [`TitleBar::window_options`].
+/// On Linux wrap the window's content in [`window_border`] for shadow and resizing.
+#[derive(IntoElement)]
+pub struct TitleBar {
+    id: ElementId,
+    icon: Option<SharedString>,
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    center: Option<AnyElement>,
+    actions: Vec<AnyElement>,
+    window_controls: bool,
+}
+
+impl TitleBar {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        TitleBar {
+            id: id.into(),
+            icon: None,
+            title: SharedString::default(),
+            subtitle: None,
+            center: None,
+            actions: Vec::new(),
+            window_controls: true,
+        }
+    }
+
+    /// Window options that leave the title bar to the app.
+    pub fn window_options() -> gpui::WindowOptions {
+        gpui_kit::component::TitleBar::window_options()
+    }
+
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// Quiet text after the title, such as the open file.
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// Something in the middle, such as a search box or tabs.
+    pub fn center(mut self, center: impl IntoElement) -> Self {
+        self.center = Some(center.into_any_element());
+        self
+    }
+
+    /// A control before the window buttons.
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.actions.push(action.into_any_element());
+        self
+    }
+
+    /// Hide minimise, maximise and close, for example on a small tool window.
+    pub fn window_controls(mut self, visible: bool) -> Self {
+        self.window_controls = visible;
+        self
+    }
+}
+
+impl RenderOnce for TitleBar {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let name = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.0))
+            .when_some(self.icon, |d, icon| d.child(Icon::new(icon).size(15.0).color(t.accent)))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.fg).child(self.title))
+            .when_some(self.subtitle, |d, text| d.child(div().text_color(t.fg_subtle).child(text)));
+        gpui_kit::component::TitleBar::new()
+            .window_controls(self.window_controls)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .pr(px(8.0))
+                    .text_size(px(12.0))
+                    .child(motion::enter(sub_id(&self.id, "name"), (-8.0, 0.0), motion::BASE, name))
+                    .child(div().flex().justify_center().flex_1().min_w_0().children(self.center))
+                    // A press on a control must not start dragging the window.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(4.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .children(self.actions),
+                    ),
+            )
+    }
+}
+

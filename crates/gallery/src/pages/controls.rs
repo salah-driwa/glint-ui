@@ -1,5 +1,9 @@
 use glint::{
-    components::{button::Size, controls::*},
+    components::{
+        button::Size,
+        controls::*,
+        workbench::{SettingRow, Settings},
+    },
     prelude::*,
     state::{keyed, update},
 };
@@ -23,6 +27,10 @@ pub fn demos() -> Vec<Demo> {
         demo("EmojiRating", "Five faces", emoji),
         demo("Stepper", "Hold to keep counting", stepper),
         demo("Chip", "Pick and remove", chips),
+        demo("Keyboard", "Tab to a control, then space, enter or arrows", keyboard),
+        demo("Descriptions and sides", "Label on either side, disabled options", described),
+        demo("Slider options", "Vertical, logarithmic, value on release", slider_options),
+        demo("Settings search", "Search, groups, reset to default, disabled rows", settings_search),
     ]
 }
 
@@ -332,6 +340,141 @@ fn chips(window: &mut Window, cx: &mut App) -> AnyElement {
                     .icon("rotate-ccw")
                     .on_change(move |_, _, cx| update(&reset, cx, |s| *s = vec!["rust", "gpui", "motion"])),
             ),
+        )
+        .into_any_element()
+}
+
+fn keyboard(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = keyed("keys", window, cx, || (false, false, 0_usize, 40.0_f32, 3.0_f32));
+    let (check, on, radio, level, stars) = *state.read(cx);
+    let (a, b, c, d, e) = (
+        state.clone(),
+        state.clone(),
+        state.clone(),
+        state.clone(),
+        state.clone(),
+    );
+    column()
+        .child(
+            Checkbox::new("k-check")
+                .label("Space or enter ticks me")
+                .checked(check)
+                .on_change(move |v, _, cx| update(&a, cx, |s| s.0 = *v)),
+        )
+        .child(
+            Switch::new("k-switch")
+                .label("And flips me")
+                .checked(on)
+                .on_change(move |v, _, cx| update(&b, cx, |s| s.1 = *v)),
+        )
+        .child(
+            RadioGroup::new("k-radio")
+                .horizontal()
+                .option("Arrows")
+                .option("move")
+                .option("me")
+                .selected(radio)
+                .on_change(move |v, _, cx| update(&c, cx, |s| s.2 = *v)),
+        )
+        .child(
+            Slider::new("k-slider")
+                .value(level)
+                .on_change(move |v, _, cx| update(&d, cx, |s| s.3 = *v)),
+        )
+        .child(
+            Rating::new("k-rating")
+                .value(stars)
+                .on_change(move |v, _, cx| update(&e, cx, |s| s.4 = *v)),
+        )
+        .into_any_element()
+}
+
+fn described(_: &mut Window, _: &mut App) -> AnyElement {
+    column()
+        .child(
+            Switch::new("d-switch")
+                .label("Sync")
+                .description("Keeps your devices alike")
+                .label_left(),
+        )
+        .child(Checkbox::new("d-check").label("Label first").label_left())
+        .child(
+            CheckboxGroup::new("d-group")
+                .option_with("Email", "A weekly summary")
+                .disabled_option("SMS, not available")
+                .selected([0]),
+        )
+        .child(
+            RadioGroup::new("d-radio")
+                .option_with("Standard", "Arrives in five days")
+                .disabled_option("Express, sold out")
+                .selected(0),
+        )
+        .into_any_element()
+}
+
+fn slider_options(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = keyed("sliders", window, cx, || (60.0_f32, 1000.0_f32, 60.0_f32));
+    let (volume, pitch, applied) = *state.read(cx);
+    let (a, b, c) = (state.clone(), state.clone(), state.clone());
+    row()
+        .gap_8()
+        .child(
+            Slider::new("up")
+                .vertical()
+                .width(160.0)
+                .value(volume)
+                .on_change(move |v, _, cx| update(&a, cx, |s| s.0 = *v))
+                .on_release(move |v, _, cx| update(&c, cx, |s| s.2 = *v)),
+        )
+        .child(
+            column()
+                .child(label(format!("Applied on release: {applied:.0}"), cx))
+                .child(
+                    Slider::new("hz")
+                        .range(20.0, 20_000.0)
+                        .logarithmic()
+                        .value(pitch)
+                        .on_change(move |v, _, cx| update(&b, cx, |s| s.1 = *v)),
+                )
+                .child(label(format!("{pitch:.0} Hz, logarithmic"), cx)),
+        )
+        .into_any_element()
+}
+
+fn settings_search(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = keyed("prefs", window, cx, || (false, 0_usize));
+    let (compact, page) = *state.read(cx);
+    let (toggle, reset, go) = (state.clone(), state.clone(), state.clone());
+    Settings::new("prefs")
+        .searchable()
+        .selected(page)
+        .on_select(move |p, _, cx| {
+            let p = *p;
+            update(&go, cx, |s| s.1 = p)
+        })
+        .page(
+            "General",
+            "settings",
+            [
+                SettingRow::new(
+                    "Compact rows",
+                    Switch::new("compact")
+                        .checked(compact)
+                        .on_change(move |v, _, cx| update(&toggle, cx, |s| s.0 = *v)),
+                )
+                .description("Fits more on the screen")
+                .group("Appearance")
+                .on_reset(compact, move |_, cx| update(&reset, cx, |s| s.0 = false)),
+                SettingRow::new("Managed by your team", Switch::new("team"))
+                    .group("Account")
+                    .disabled(true),
+            ],
+        )
+        .page(
+            "Privacy",
+            "lock",
+            [SettingRow::new("Send crash reports", Switch::new("crash"))],
         )
         .into_any_element()
 }

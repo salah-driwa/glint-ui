@@ -1,14 +1,17 @@
 //! Pieces of chat and agent interfaces.
 //!
-//! All text is shown as it is given; use `gpui-kit`'s Markdown view for rich answers and pass it
-//! to [`ChatBubble`] as a child.
+//! All text is shown as it is given; for rich answers pass a
+//! [`Markdown`](crate::components::text::Markdown) view to [`ChatBubble`] as a child.
 
 use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
 
-use gpui::{AnimationExt as _, ClipboardItem, Focusable as _, ScrollHandle, StyleRefinement, Subscription};
+use gpui::{
+    AnimationExt as _, ClipboardItem, Focusable as _, ImageSource, ScrollHandle, StyleRefinement,
+    Subscription, img,
+};
 use gpui_kit::component::input::InputEvent;
 
 use crate::components::button::{Button, ButtonVariant, Size};
@@ -105,6 +108,10 @@ pub struct ChatBubble {
     time: Option<SharedString>,
     copyable: bool,
     children: Vec<AnyElement>,
+    avatar: Option<AnyElement>,
+    image: Option<ImageSource>,
+    reactions: Vec<(SharedString, usize, bool)>,
+    on_react: Option<ValueHandler<usize>>,
 }
 
 impl ChatBubble {
@@ -117,7 +124,36 @@ impl ChatBubble {
             time: None,
             copyable: false,
             children: Vec::new(),
+            avatar: None,
+            image: None,
+            reactions: Vec::new(),
+            on_react: None,
         }
+    }
+
+    /// Your own element in place of the round icon.
+    pub fn avatar(mut self, avatar: impl IntoElement) -> Self {
+        self.avatar = Some(avatar.into_any_element());
+        self
+    }
+
+    /// A picture of the sender, cut to a circle.
+    pub fn image(mut self, source: impl Into<ImageSource>) -> Self {
+        self.image = Some(source.into());
+        self
+    }
+
+    /// A reaction under the message: its emoji or word, how many chose it, and whether the
+    /// reader is one of them.
+    pub fn reaction(mut self, label: impl Into<SharedString>, count: usize, mine: bool) -> Self {
+        self.reactions.push((label.into(), count, mine));
+        self
+    }
+
+    /// Told which reaction was clicked.
+    pub fn on_react(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_react = Some(Rc::new(f));
+        self
     }
 
     pub fn text(mut self, text: impl Into<SharedString>) -> Self {
@@ -181,6 +217,48 @@ impl RenderOnce for ChatBubble {
                     .size(14.0)
                     .color(if mine { t.fg_muted } else { t.accent }),
             );
+        let avatar = match (self.avatar, self.image) {
+            (Some(own), _) => div().flex_none().child(own).into_any_element(),
+            (None, Some(source)) => img(source)
+                .flex_none()
+                .size(px(28.0))
+                .rounded_full()
+                .into_any_element(),
+            (None, None) => avatar.into_any_element(),
+        };
+        let reactions = (!self.reactions.is_empty()).then(|| {
+            let mut row = div().flex().flex_wrap().gap(px(4.0));
+            for (ix, (label, count, chosen)) in self.reactions.into_iter().enumerate() {
+                let react = self.on_react.clone();
+                row = row.child(
+                    div()
+                        .id(sub_id(&self.id, format!("reaction-{ix}")))
+                        .flex()
+                        .gap(px(4.0))
+                        .px(px(8.0))
+                        .h(px(22.0))
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .text_size(px(11.0))
+                        .map(|d| {
+                            if chosen {
+                                d.border_color(t.accent).bg(t.soft(Tone::Accent))
+                            } else {
+                                d.border_color(t.border).bg(t.surface)
+                            }
+                        })
+                        .child(label)
+                        .child(count.to_string())
+                        .when_some(react, |d, react| {
+                            d.cursor_pointer()
+                                .tab_index(0)
+                                .on_click(move |_, window, cx| react(&ix, window, cx))
+                        }),
+                );
+            }
+            row
+        });
         let meta = (self.name.is_some() || self.time.is_some()).then(|| {
             div()
                 .flex()
@@ -229,6 +307,7 @@ impl RenderOnce for ChatBubble {
             .map(|d| if mine { d.items_end() } else { d.items_start() })
             .when_some(meta, |d, meta| d.child(meta))
             .child(bubble)
+            .children(reactions)
             .when_some(copy, |d, copy| d.child(copy));
         let line = div().flex().flex_none().w_full().gap_2().items_start().map(|d| {
             if mine {
@@ -241,12 +320,19 @@ impl RenderOnce for ChatBubble {
     }
 }
 
-/// A scrolling column of messages that jumps to the newest one when one is added.
+/// Whether the last row of a scrolled list is in view.
+fn at_end(handle: &ScrollHandle) -> bool {
+    f32::from(handle.max_offset().y) + f32::from(handle.offset().y) <= 8.0
+}
+
+/// A scrolling column of messages that stays with the newest one, also while it grows, until
+/// the reader scrolls up. A button then takes them back.
 #[derive(IntoElement)]
 pub struct MessageList {
     id: ElementId,
     base: gpui::Div,
     children: Vec<AnyElement>,
+    handle: Option<ScrollHandle>,
 }
 
 impl MessageList {
@@ -255,7 +341,14 @@ impl MessageList {
             id: id.into(),
             base: div(),
             children: Vec::new(),
+            handle: None,
         }
+    }
+
+    /// Use your own handle, to read or set the position from code.
+    pub fn handle(mut self, handle: &ScrollHandle) -> Self {
+        self.handle = Some(handle.clone());
+        self
     }
 }
 
@@ -273,22 +366,69 @@ impl ParentElement for MessageList {
 
 impl RenderOnce for MessageList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let scroll = keyed(sub_id(&self.id, "scroll"), window, cx, ScrollHandle::new);
-        let seen = keyed(sub_id(&self.id, "count"), window, cx, || 0usize);
-        let handle = scroll.read(cx).clone();
-        let count = self.children.len();
-        if *seen.read(cx) != count {
-            seen.update(cx, |s, _| *s = count);
+        let handle = match self.handle {
+            Some(handle) => handle,
+            None => keyed(sub_id(&self.id, "scroll"), window, cx, ScrollHandle::new)
+                .read(cx)
+                .clone(),
+        };
+        let stuck = keyed(sub_id(&self.id, "stuck"), window, cx, || true);
+        let follow = *stuck.read(cx);
+        if follow {
             handle.scroll_to_bottom();
         }
-        self.base
-            .id(self.id)
+        let (wheel, wheel_handle) = (stuck.clone(), handle.clone());
+        let list = div()
+            .id(self.id.clone())
             .flex()
             .flex_col()
+            .flex_auto()
+            .min_h_0()
             .gap_3()
             .overflow_y_scroll()
             .track_scroll(&handle)
-            .children(self.children)
+            .on_scroll(move |event, window, cx| {
+                let up = event.delta.pixel_delta(px(16.0)).y > px(0.0);
+                let (stuck, handle) = (wheel.clone(), wheel_handle.clone());
+                // After the list itself has moved.
+                window.defer(cx, move |_, cx| {
+                    // With nothing to scroll there is nothing to leave.
+                    let now = if up {
+                        handle.max_offset().y <= px(0.5)
+                    } else {
+                        at_end(&handle)
+                    };
+                    if *stuck.read(cx) != now {
+                        update(&stuck, cx, |s| *s = now);
+                    }
+                });
+            })
+            .children(self.children);
+        self.base
+            .relative()
+            .flex()
+            .flex_col()
+            .child(list)
+            .when(!follow && !at_end(&handle), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(8.0))
+                        .left_0()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            Button::new(sub_id(&self.id, "latest"))
+                                .icon("arrow-down")
+                                .label("Jump to latest")
+                                .variant(ButtonVariant::Secondary)
+                                .size(Size::Sm)
+                                .pill()
+                                .on_click(move |_, _, cx| update(&stuck, cx, |s| *s = true)),
+                        ),
+                )
+            })
     }
 }
 

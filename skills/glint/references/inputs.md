@@ -8,6 +8,14 @@ A single line field. The label floats up when the field is focused or filled.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn value(mut self, value: impl Into<SharedString>) -> Self
+pub fn readonly(mut self, readonly: bool) -> Self
+pub fn validate(mut self, f: impl Fn(&str, &mut App) -> bool + 'static) -> Self
+pub fn number_mask(mut self, separator: char, fraction: usize) -> Self
+pub fn prefix(mut self, prefix: impl IntoElement) -> Self
+pub fn suffix(mut self, suffix: impl IntoElement) -> Self
+pub fn on_paste( mut self, f: impl Fn(&gpui::ClipboardItem, &mut Window, &mut App) -> bool + 'static, ) -> Self
+pub fn on_unmasked_change( mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static, ) -> Self
 pub fn label(mut self, label: impl Into<SharedString>) -> Self
 pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self
 pub fn default_value(mut self, value: impl Into<SharedString>) -> Self
@@ -40,6 +48,9 @@ A growing multi line field with an optional character counter.
 pub fn new(id: impl Into<ElementId>) -> Self
 pub fn label(mut self, label: impl Into<SharedString>) -> Self
 pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self
+pub fn value(mut self, value: impl Into<SharedString>) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
+pub fn readonly(mut self, readonly: bool) -> Self
 pub fn rows(mut self, min: usize, max: usize) -> Self
 pub fn max_chars(mut self, max: usize) -> Self
 pub fn hint(mut self, hint: impl Into<SharedString>) -> Self
@@ -81,6 +92,10 @@ pub fn new(id: impl Into<ElementId>) -> Self
 pub fn label(mut self, label: impl Into<SharedString>) -> Self
 pub fn suffix(mut self, suffix: impl Into<SharedString>) -> Self
 pub fn default_value(mut self, value: f64) -> Self
+pub fn value(mut self, value: f64) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
+pub fn readonly(mut self, readonly: bool) -> Self
+pub fn separator(mut self, separator: char) -> Self
 pub fn min(mut self, min: f64) -> Self
 pub fn max(mut self, max: f64) -> Self
 pub fn step(mut self, step: f64) -> Self
@@ -98,6 +113,10 @@ pub fn length(mut self, length: usize) -> Self
 pub fn masked(mut self) -> Self
 pub fn alphanumeric(mut self) -> Self
 pub fn error(mut self, error: bool) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
+pub fn default_value(mut self, value: impl Into<SharedString>) -> Self
+pub fn value(mut self, value: impl Into<SharedString>) -> Self
+pub fn group(mut self, size: usize) -> Self
 pub fn on_change(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self
 pub fn on_complete(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self
 ```
@@ -121,6 +140,10 @@ A field with text or a button joined to its sides.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
+pub fn default_value(mut self, value: impl Into<SharedString>) -> Self
+pub fn value(mut self, value: impl Into<SharedString>) -> Self
+pub fn on_change(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self
 pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self
 pub fn leading(mut self, text: impl Into<SharedString>) -> Self
 pub fn trailing(mut self, text: impl Into<SharedString>) -> Self
@@ -142,6 +165,8 @@ Label, required mark, hint and error around any control.
 
 ```rust
 pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self
+pub fn horizontal(mut self) -> Self
+pub fn label_width(mut self, width: f32) -> Self
 pub fn required(mut self) -> Self
 pub fn hint(mut self, hint: impl Into<SharedString>) -> Self
 pub fn error(mut self, error: Option<impl Into<SharedString>>) -> Self
@@ -164,6 +189,8 @@ Stacks fields in one or more columns, with the actions at the bottom right.
 pub fn new() -> Self
 pub fn columns(mut self, columns: usize) -> Self
 pub fn action(mut self, action: impl IntoElement) -> Self
+pub fn horizontal(mut self, label_width: f32) -> Self
+pub fn field(mut self, field: Field) -> Self
 ```
 
 ### FileDropzone
@@ -209,11 +236,15 @@ pub fn on_change(mut self, f: impl Fn(&Strokes, &mut Window, &mut App) + 'static
 
 ### ColorPicker
 
-A saturation square, a hue bar, a hex field and optional presets.
+A saturation square, a hue bar, an optional opacity bar, a hex field and presets.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
 pub fn default_color(mut self, color: Hsla) -> Self
+pub fn value(mut self, color: Hsla) -> Self
+pub fn alpha(mut self) -> Self
+pub fn popover(mut self) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
 pub fn presets(mut self, presets: impl IntoIterator<Item = Hsla>) -> Self
 pub fn on_change(mut self, f: impl Fn(&Hsla, &mut Window, &mut App) + 'static) -> Self
 ```
@@ -612,6 +643,167 @@ fn swatches(window: &mut Window, cx: &mut App) -> AnyElement {
                     update(&chosen, cx, |s| *s = i)
                 }),
         )
+        .into_any_element()
+}
+```
+
+### Label
+
+```rust
+fn labels(_: &mut Window, _: &mut App) -> AnyElement {
+    column()
+        .child(Label::new("Email").required())
+        .child(Label::new("Company").note("optional"))
+        .child(Label::new("Password").icon("lock"))
+        .child(Label::new("Disabled").disabled())
+        .into_any_element()
+}
+```
+
+### CodeEditor
+
+```rust
+fn code_editor(_: &mut Window, _: &mut App) -> AnyElement {
+    CodeEditor::new("editor")
+        .title("main.rs")
+        .language("rust")
+        .default_value("fn main() {\n    let parts = vec![\"wing\", \"rib\"];\n    for part in &parts {\n        println!(\"{part}\");\n    }\n}\n")
+        .into_any_element()
+}
+```
+
+### Field options
+
+```rust
+fn field_options(window: &mut Window, cx: &mut App) -> AnyElement {
+    let raw = keyed("opt-raw", window, cx, SharedString::default);
+    let now = raw.read(cx).clone();
+    let muted = cx.theme().fg_subtle;
+    narrow()
+        .child(
+            TextField::new("opt-site")
+                .label("Website")
+                .prefix(div().text_color(muted).child("https://"))
+                .suffix(div().text_color(muted).child(".com")),
+        )
+        .child(
+            TextField::new("opt-letters")
+                .label("Letters only")
+                .validate(|text, _| text.chars().all(char::is_alphabetic)),
+        )
+        .child(
+            TextField::new("opt-price")
+                .label("Price")
+                .number_mask(',', 2)
+                .default_value("1234567.5")
+                .on_unmasked_change(move |v, _, cx| update(&raw, cx, |s| *s = v.clone())),
+        )
+        .child(label(format!("Without separators: {now}"), cx))
+        .child(TextField::new("opt-key").label("Readonly").default_value("sk-1234").readonly(true))
+        .child(
+            NumberField::new("opt-big")
+                .label("Grouped number")
+                .separator(',')
+                .step(500.0)
+                .default_value(12_000.0),
+        )
+        .into_any_element()
+}
+```
+
+### Controlled values
+
+```rust
+fn controlled(window: &mut Window, cx: &mut App) -> AnyElement {
+    let preset = keyed("opt-preset", window, cx, || 0_usize);
+    let at = *preset.read(cx);
+    let (name, amount, code) = [("Ada", 1.0, "1234"), ("Grace", 7.0, "9876")][at];
+    narrow()
+        .child(TextField::new("opt-name").label("Name").value(name))
+        .child(TextareaField::new("opt-note").label("Note").value(format!("Hello, {name}.")))
+        .child(NumberField::new("opt-amount").label("Amount").value(amount))
+        .child(PinInput::new("opt-code").length(4).group(2).value(code))
+        .child(Button::new("opt-other").label("Load the other record").on_click(
+            move |_, _, cx| update(&preset, cx, |s| *s = 1 - *s),
+        ))
+        .into_any_element()
+}
+```
+
+### Disabled and horizontal
+
+```rust
+fn disabled(_: &mut Window, _: &mut App) -> AnyElement {
+    column()
+        .w(px(420.0))
+        .child(NumberField::new("opt-n").label("Number").disabled(true))
+        .child(PinInput::new("opt-p").length(4).default_value("12").disabled(true))
+        .child(InputGroup::new("opt-g").leading("https://").action("Go", |_, _, _| {}).disabled(true))
+        .child(
+            Form::new()
+                .horizontal(110.0)
+                .field(Field::new("host", "Host").required().child(TextField::new("opt-h")))
+                .field(
+                    Field::new("port", "Port")
+                        .hint("Usually 22")
+                        .child(TextField::new("opt-o").default_value("22")),
+                ),
+        )
+        .into_any_element()
+}
+```
+
+### ColorPicker popover
+
+```rust
+fn color_popover(window: &mut Window, cx: &mut App) -> AnyElement {
+    let start = cx.theme().accent.opacity(0.7);
+    let color = keyed("opt-color", window, cx, move || start);
+    let value = *color.read(cx);
+    column()
+        .h(px(380.0))
+        .child(
+            ColorPicker::new("opt-pop")
+                .popover()
+                .alpha()
+                .value(value)
+                .on_change(move |c, _, cx| update(&color, cx, |s| *s = *c)),
+        )
+        .child(label(to_hex_alpha(value), cx))
+        .into_any_element()
+}
+```
+
+### CodeEditor options
+
+```rust
+fn editor_options(window: &mut Window, cx: &mut App) -> AnyElement {
+    let length = keyed("opt-length", window, cx, || None::<usize>);
+    let typed = *length.read(cx);
+    column()
+        .child(
+            CodeEditor::new("opt-readonly")
+                .title("readonly, no line numbers")
+                .language("rust")
+                .default_value("let answer = 42; // select and copy, but no edits\n")
+                .readonly(true)
+                .line_numbers(false)
+                .height(70.0),
+        )
+        .child(
+            CodeEditor::new("opt-watched")
+                .title("on_change, no soft wrap")
+                .soft_wrap(false)
+                .height(90.0)
+                .on_change(move |v, _, cx| {
+                    let n = v.len();
+                    update(&length, cx, |s| *s = Some(n))
+                }),
+        )
+        .child(label(
+            typed.map_or("Type above".into(), |n| format!("{n} bytes")),
+            cx,
+        ))
         .into_any_element()
 }
 ```

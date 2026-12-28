@@ -6,6 +6,8 @@
 
 ```rust
 pub fn new(label: impl Into<SharedString>) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
+pub fn closable(mut self, closable: bool) -> Self
 pub fn icon(mut self, icon: impl Into<SharedString>) -> Self
 pub fn badge(mut self, text: impl Into<SharedString>) -> Self
 ```
@@ -18,7 +20,7 @@ TabsVariant::{Underline, Pill}
 
 ### Tabs
 
-A row of choices with a marker that slides to the chosen one. Draw the panel yourself.
+A row of choices with a marker that slides to the chosen one. Draw the panel yourself. With the keyboard on a tab, the arrows, Home and End move along the row.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
@@ -26,7 +28,11 @@ pub fn tab(mut self, tab: impl Into<Tab>) -> Self
 pub fn selected(mut self, ix: usize) -> Self
 pub fn variant(mut self, variant: TabsVariant) -> Self
 pub fn plain(mut self) -> Self
+pub fn scrollable(mut self) -> Self
+pub fn prefix(mut self, element: impl IntoElement) -> Self
+pub fn suffix(mut self, element: impl IntoElement) -> Self
 pub fn on_change(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self
+pub fn on_close(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self
 ```
 
 ### Breadcrumbs
@@ -46,10 +52,23 @@ Page numbers, counted from 1, with a pill that slides to the current one.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn compact(mut self) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
 pub fn page(mut self, page: usize) -> Self
 pub fn total(mut self, total: usize) -> Self
 pub fn siblings(mut self, siblings: usize) -> Self
 pub fn on_change(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self
+```
+
+### Step
+
+One stage of [`Steps`], when it needs more than a title.
+
+```rust
+pub fn new(title: impl Into<SharedString>) -> Self
+pub fn description(mut self, text: impl Into<SharedString>) -> Self
+pub fn icon(mut self, icon: impl Into<SharedString>) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
 ```
 
 ### Steps
@@ -59,6 +78,7 @@ Progress through numbered stages; the line between them fills as you go.
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
 pub fn step(mut self, title: impl Into<SharedString>) -> Self
+pub fn item(mut self, step: Step) -> Self
 pub fn step_with(mut self, title: impl Into<SharedString>, description: impl Into<SharedString>) -> Self
 pub fn current(mut self, current: usize) -> Self
 pub fn vertical(mut self) -> Self
@@ -67,15 +87,21 @@ pub fn on_change(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) 
 
 ### NavItem
 
+One row of a [`Sidebar`].
+
 ```rust
 pub fn new(icon: impl Into<SharedString>, label: impl Into<SharedString>) -> Self
 pub fn badge(mut self, text: impl Into<SharedString>) -> Self
 pub fn section(mut self, title: impl Into<SharedString>) -> Self
+pub fn child(mut self, item: NavItem) -> Self
+pub fn closed(mut self) -> Self
+pub fn suffix(mut self, draw: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
 ```
 
 ### Sidebar
 
-A side menu that narrows to icons. Give it a parent with a height.
+A side menu that narrows to icons. Give it a parent with a height. Items are numbered in the order they are added, nested ones right after their parent.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
@@ -83,6 +109,8 @@ pub fn title(mut self, title: impl Into<SharedString>) -> Self
 pub fn item(mut self, item: NavItem) -> Self
 pub fn selected(mut self, ix: usize) -> Self
 pub fn collapsed(mut self, collapsed: bool) -> Self
+pub fn header(mut self, element: impl IntoElement) -> Self
+pub fn footer(mut self, element: impl IntoElement) -> Self
 pub fn on_select(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self
 pub fn on_toggle(mut self, f: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self
 ```
@@ -463,6 +491,239 @@ fn back_to_top(window: &mut Window, cx: &mut App) -> AnyElement {
         .border_color(t.border)
         .child(list)
         .child(BackToTop::new("top", &scroll).threshold(80.0))
+        .into_any_element()
+}
+```
+
+### Toolbar
+
+```rust
+fn toolbar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let on = keyed("on", window, cx, || vec![0usize]);
+    let active = on.read(cx).clone();
+    column()
+        .h(px(90.0))
+        .justify_end()
+        .items_start()
+        .child(
+            Toolbar::new("tools")
+                .tool("star", "Favourite")
+                .tool("eye", "Preview")
+                .tool("bell", "Notify")
+                .divider()
+                .tool("copy", "Copy")
+                .tool("search", "Find")
+                .active(active)
+                .on_action(move |ix, _, cx| {
+                    let ix = *ix;
+                    update(&on, cx, |on| {
+                        match on.iter().position(|v| *v == ix) {
+                            Some(at) => {
+                                on.remove(at);
+                            }
+                            None => on.push(ix),
+                        }
+                    })
+                }),
+        )
+        .into_any_element()
+}
+```
+
+### TitleBar
+
+```rust
+fn title_bar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let saved = keyed("saved", window, cx, || false);
+    let done = *saved.read(cx);
+    let t = cx.theme().clone();
+    div()
+        .w_full()
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .overflow_hidden()
+        .child(
+            TitleBar::new("title")
+                .icon("folder")
+                .title("Planner")
+                .subtitle(if done { "roadmap.md" } else { "roadmap.md (edited)" })
+                .action(
+                    Button::new("save")
+                        .icon("check")
+                        .variant(ButtonVariant::Ghost)
+                        .size(Size::Sm)
+                        .on_click(move |_, _, cx| update(&saved, cx, |s| *s = !*s)),
+                ),
+        )
+        .child(div().h(px(90.0)))
+        .into_any_element()
+}
+```
+
+### StatusBar
+
+```rust
+fn status_bar(window: &mut Window, cx: &mut App) -> AnyElement {
+    let problems = keyed("problems", window, cx, || 2usize);
+    let count = *problems.read(cx);
+    StatusBar::new("status")
+        .left(StatusItem::new("main").icon("folder"))
+        .left(
+            StatusItem::new(format!("{count} problems"))
+                .icon("triangle-alert")
+                .tone(if count > 0 { Tone::Warning } else { Tone::Success })
+                .on_click(move |_, cx| update(&problems, cx, |p| *p = p.checked_sub(1).unwrap_or(3))),
+        )
+        .right(StatusItem::new("Ln 12, Col 4"))
+        .right(StatusItem::new("UTF-8"))
+        .right(StatusItem::new("Ready").icon("check").tone(Tone::Success))
+        .into_any_element()
+}
+```
+
+### Tabs that close
+
+```rust
+fn tabs_more(window: &mut Window, cx: &mut App) -> AnyElement {
+    let names = keyed("names", window, cx, || (1..9).collect::<Vec<usize>>());
+    let (at, set) = index("at", 0, window, cx);
+    let list = names.read(cx).clone();
+    let (add, close) = (names.clone(), names);
+    let mut tabs = Tabs::new("files")
+        .scrollable()
+        .selected(at)
+        .on_change(set)
+        .on_close(move |ix, _, cx| {
+            let ix = *ix;
+            update(&close, cx, |n| {
+                n.remove(ix);
+            });
+        })
+        .suffix(
+            Button::new("new-tab")
+                .icon("plus")
+                .variant(ButtonVariant::Ghost)
+                .size(Size::Sm)
+                .tooltip("New file")
+                .on_click(move |_, _, cx| {
+                    update(&add, cx, |n| n.push(n.last().map_or(1, |l| l + 1)))
+                }),
+        );
+    for (ix, n) in list.into_iter().enumerate() {
+        tabs = tabs.tab(Tab::new(format!("File {n}")).disabled(ix == 2));
+    }
+    div().w(px(460.0)).child(tabs).into_any_element()
+}
+```
+
+### Pagination, compact
+
+```rust
+fn pagination_compact(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 3, window, cx);
+    column()
+        .child(
+            Pagination::new("compact")
+                .compact()
+                .page(at.max(1))
+                .total(12)
+                .on_change(set),
+        )
+        .child(Pagination::new("off").disabled(true).page(2).total(5))
+        .into_any_element()
+}
+```
+
+### Steps with icons
+
+```rust
+fn steps_icons(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 1, window, cx);
+    Steps::new("icons")
+        .item(Step::new("Cart").icon("inbox"))
+        .item(Step::new("Address").icon("house").description("Where to"))
+        .item(Step::new("Gift wrap").icon("sparkles").disabled(true))
+        .item(Step::new("Done").icon("check"))
+        .current(at)
+        .on_change(set)
+        .into_any_element()
+}
+```
+
+### Sidebar, nested
+
+```rust
+fn sidebar_nested(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (at, set) = index("at", 2, window, cx);
+    let t = cx.theme().clone();
+    div()
+        .h(px(300.0))
+        .flex()
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .overflow_hidden()
+        .child(
+            Sidebar::new("nested")
+                .title("Docs")
+                .item(NavItem::new("house", "Home"))
+                .item(
+                    NavItem::new("folder", "Guides")
+                        .child(NavItem::new("image", "Theming"))
+                        .child(NavItem::new("sparkles", "Motion")),
+                )
+                .item(
+                    NavItem::new("inbox", "Updates").suffix(|_, cx| {
+                        div()
+                            .size(px(8.0))
+                            .rounded_full()
+                            .bg(cx.theme().accent)
+                            .into_any_element()
+                    }),
+                )
+                .item(NavItem::new("settings", "Admin").disabled(true))
+                .footer(label("Signed in as Sam", cx))
+                .selected(at)
+                .on_select(set),
+        )
+        .into_any_element()
+}
+```
+
+### History
+
+```rust
+fn history(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = keyed("history", window, cx, || {
+        glint::components::history::History::new(0i64)
+    });
+    let h = state.read(cx);
+    let (value, can_undo, can_redo) = (*h.get(), h.can_undo(), h.can_redo());
+    let button = |id: &'static str, text: &'static str, off: bool, step: i8| {
+        let state = state.clone();
+        Button::new(id)
+            .label(text)
+            .size(Size::Sm)
+            .variant(ButtonVariant::Secondary)
+            .disabled(off)
+            .on_click(move |_, _, cx| {
+                update(&state, cx, |h| match step {
+                    0 => h.push(*h.get() + 1),
+                    1 => {
+                        h.redo();
+                    }
+                    _ => {
+                        h.undo();
+                    }
+                })
+            })
+    };
+    row()
+        .child(button("undo", "Undo", !can_undo, -1))
+        .child(button("redo", "Redo", !can_redo, 1))
+        .child(button("bump", "Add one", false, 0))
+        .child(div().child(value.to_string()))
         .into_any_element()
 }
 ```

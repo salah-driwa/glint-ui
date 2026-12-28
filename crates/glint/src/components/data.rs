@@ -5,24 +5,30 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnimationExt as _, ClipboardItem, DragMoveEvent, HighlightStyle, ImageSource, ObjectFit, Render,
-    ScrollStrategy, StyledText, UniformListScrollHandle, img, prelude::*, uniform_list,
+    AnimationExt as _, ClickEvent, ClipboardItem, DragMoveEvent, HighlightStyle, ImageSource, KeyDownEvent,
+    MouseDownEvent, ObjectFit, Render, ScrollStrategy, StyledText, UniformListScrollHandle, img, prelude::*,
+    uniform_list,
 };
+use gpui_kit::component::{h_virtual_list, scroll::Scrollbar as KitScrollbar, v_virtual_list};
+
+/// Scrolls a [`VirtualList`] from code: `scroll_to_item` and `scroll_to_bottom`.
+pub use gpui_kit::component::VirtualListScrollHandle as VirtualHandle;
 
 use crate::components::button::{Button, ButtonVariant, Size};
 use crate::components::layout::{
     Card, CardVariant, Collapsible, appear, arrive, arrived, pop_icon, scroll_box,
 };
+use crate::components::overlays::{MenuAnchor, MenuItem, menu};
 use crate::input::{Input, text_state};
 use crate::prelude::*;
 use crate::reveal::{Motion, defaults, on_view};
 use crate::scroll::{Scrollbar, ScrollbarStyle};
 use crate::state::{Handler, keyed, sub_id, update};
 
-type Draw = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement + 'static>;
+pub(crate) type Draw = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement + 'static>;
 
 /// The little square used for row selection.
-fn tick(on: bool, partial: bool, t: &Theme) -> gpui::Div {
+pub(crate) fn tick(on: bool, partial: bool, t: &Theme) -> gpui::Div {
     let filled = on || partial;
     div()
         .flex()
@@ -52,7 +58,7 @@ pub enum Density {
 }
 
 impl Density {
-    fn pick(self, compact: f32, cozy: f32, comfortable: f32) -> f32 {
+    pub(crate) fn pick(self, compact: f32, cozy: f32, comfortable: f32) -> f32 {
         match self {
             Density::Compact => compact,
             Density::Cozy => cozy,
@@ -63,6 +69,7 @@ impl Density {
 
 // ---------------------------------------------------------------- Table and DataTable
 
+/// Which side of a column its values sit on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ColumnAlign {
     #[default]
@@ -71,22 +78,72 @@ pub enum ColumnAlign {
     Right,
 }
 
-#[derive(Clone)]
+/// A column of a [`Table`] or a [`DataGrid`](crate::components::datatable::DataGrid).
+#[derive(Clone, PartialEq)]
 pub struct Column {
-    title: SharedString,
-    width: Option<f32>,
-    align: ColumnAlign,
-    sortable: bool,
+    pub(crate) title: SharedString,
+    pub(crate) width: Option<f32>,
+    pub(crate) align: ColumnAlign,
+    pub(crate) sortable: bool,
+    pub(crate) key: Option<SharedString>,
+    pub(crate) frozen: bool,
+    pub(crate) resizable: bool,
+    pub(crate) movable: bool,
+    pub(crate) min_width: f32,
+    pub(crate) max_width: f32,
 }
 
 impl Column {
+    /// A column headed `title`.
     pub fn new(title: impl Into<SharedString>) -> Self {
         Column {
             title: title.into(),
             width: None,
             align: ColumnAlign::Left,
             sortable: false,
+            key: None,
+            frozen: false,
+            resizable: true,
+            movable: true,
+            min_width: 40.0,
+            max_width: 1200.0,
         }
+    }
+
+    /// The name a data source and sort events know this column by; the title if not set.
+    pub fn key(mut self, key: impl Into<SharedString>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// The key, or the title without one.
+    pub fn name(&self) -> &SharedString {
+        self.key.as_ref().unwrap_or(&self.title)
+    }
+
+    /// Keep this column at the left while the others scroll sideways (`DataGrid` only).
+    pub fn frozen(mut self) -> Self {
+        self.frozen = true;
+        self
+    }
+
+    /// Whether its right edge can be dragged (`DataGrid` only; on by default).
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    /// Whether it can be dragged to another place (`DataGrid` only; on by default).
+    pub fn movable(mut self, movable: bool) -> Self {
+        self.movable = movable;
+        self
+    }
+
+    /// The narrowest and widest a drag can make it (`DataGrid` only).
+    pub fn limits(mut self, min: f32, max: f32) -> Self {
+        self.min_width = min;
+        self.max_width = max.max(min);
+        self
     }
 
     /// A fixed width; without one the column shares what is left.
@@ -95,11 +152,13 @@ impl Column {
         self
     }
 
+    /// Which side the values sit on.
     pub fn align(mut self, align: ColumnAlign) -> Self {
         self.align = align;
         self
     }
 
+    /// Let a click on the header sort by this column.
     pub fn sortable(mut self) -> Self {
         self.sortable = true;
         self
@@ -127,12 +186,25 @@ impl Column {
 /// One table value: what is shown, and what it sorts and filters by.
 #[derive(Clone)]
 pub struct Cell {
-    text: SharedString,
-    number: Option<f64>,
-    draw: Option<Draw>,
+    pub(crate) text: SharedString,
+    pub(crate) number: Option<f64>,
+    pub(crate) draw: Option<Draw>,
 }
 
 impl Cell {
+    /// What it sorts, filters and exports by.
+    pub fn text(&self) -> &SharedString {
+        &self.text
+    }
+
+    /// Order of two cells: by number when both have one, else by text ignoring case.
+    pub(crate) fn order(&self, other: &Cell) -> std::cmp::Ordering {
+        match (self.number, other.number) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            _ => self.text.to_lowercase().cmp(&other.text.to_lowercase()),
+        }
+    }
+
     /// An element of your own, sorted and filtered as `text`.
     pub fn custom<E: IntoElement + 'static>(
         text: impl Into<SharedString>,
@@ -620,9 +692,23 @@ type DrawItem = Rc<dyn Fn(usize, &mut Window, &mut App) -> AnyElement + 'static>
 struct VirtualState {
     handle: UniformListScrollHandle,
     jumped: Option<usize>,
+    /// For lists whose items are sized one by one.
+    sized: VirtualHandle,
+    /// Item count last seen, for following the end.
+    seen: usize,
 }
 
-/// Draws only the rows in view, so it can hold any number. Rows must be the same height.
+/// The entity `gpui-component`'s virtual list asks for items through; never drawn.
+struct VirtualView;
+
+impl Render for VirtualView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// Draws only the rows in view, so it can hold any number. Rows are the same height unless
+/// sizes are given with [`VirtualList::item_sizes`].
 #[derive(IntoElement)]
 pub struct VirtualList {
     id: ElementId,
@@ -634,9 +720,14 @@ pub struct VirtualList {
     scrollbar: ScrollbarStyle,
     motion: Option<Motion>,
     item: DrawItem,
+    sizes: Option<Rc<dyn Fn(usize) -> f32>>,
+    horizontal: bool,
+    handle: Option<VirtualHandle>,
+    follow_end: bool,
 }
 
 impl VirtualList {
+    /// `count` items, each drawn by `item` when it comes into view.
     pub fn new<E: IntoElement + 'static>(
         id: impl Into<ElementId>,
         count: usize,
@@ -654,24 +745,59 @@ impl VirtualList {
             item: Rc::new(move |ix, window: &mut Window, cx: &mut App| {
                 item(ix, window, cx).into_any_element()
             }),
+            sizes: None,
+            horizontal: false,
+            handle: None,
+            follow_end: false,
         }
     }
 
+    /// Give every item its own height (width when [`VirtualList::horizontal`]).
+    pub fn item_sizes(mut self, size: impl Fn(usize) -> f32 + 'static) -> Self {
+        self.sizes = Some(Rc::new(size));
+        self
+    }
+
+    /// Lay the items side by side and scroll sideways. They are 120 wide unless
+    /// [`VirtualList::item_sizes`] says otherwise.
+    pub fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        self
+    }
+
+    /// Use your own handle to scroll from code. Items are then 30 tall unless
+    /// [`VirtualList::item_sizes`] says otherwise.
+    pub fn handle(mut self, handle: &VirtualHandle) -> Self {
+        self.handle = Some(handle.clone());
+        self
+    }
+
+    /// Start at the end and go there again whenever items are added, as a log does. Items are
+    /// 30 tall unless [`VirtualList::item_sizes`] says otherwise.
+    pub fn follow_end(mut self) -> Self {
+        self.follow_end = true;
+        self
+    }
+
+    /// Height of the list.
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
         self
     }
 
+    /// A frame around the list (on by default).
     pub fn bordered(mut self, bordered: bool) -> Self {
         self.bordered = bordered;
         self
     }
 
+    /// Corner radius of the frame.
     pub fn radius(mut self, radius: f32) -> Self {
         self.radius = Some(radius);
         self
     }
 
+    /// How the scrollbar looks (vertical lists).
     pub fn scrollbar(mut self, style: ScrollbarStyle) -> Self {
         self.scrollbar = style;
         self
@@ -696,19 +822,103 @@ impl RenderOnce for VirtualList {
         let state = keyed(sub_id(&self.id, "virtual"), window, cx, || VirtualState {
             handle: UniformListScrollHandle::new(),
             jumped: None,
+            sized: VirtualHandle::new(),
+            seen: 0,
         });
         let handle = state.read(cx).handle.clone();
+        let sized = self.horizontal || self.sizes.is_some() || self.handle.is_some() || self.follow_end;
+        let own = self.handle.unwrap_or_else(|| state.read(cx).sized.clone());
+        if self.follow_end && state.read(cx).seen != self.count {
+            if self.count > state.read(cx).seen {
+                own.scroll_to_bottom();
+            }
+            let count = self.count;
+            state.update(cx, |s, _| s.seen = count);
+        }
         if state.read(cx).jumped != self.scroll_to {
             if let Some(ix) = self.scroll_to {
-                handle.scroll_to_item(ix, ScrollStrategy::Top);
+                if sized {
+                    own.scroll_to_item(ix, ScrollStrategy::Top);
+                } else {
+                    handle.scroll_to_item(ix, ScrollStrategy::Top);
+                }
             }
             let to = self.scroll_to;
             state.update(cx, |s, _| s.jumped = to);
         }
         let item = self.item;
-        let scroll = handle.0.borrow().base_handle.clone();
-        let bar = Scrollbar::new(sub_id(&self.id, "scrollbar"), &scroll).style(self.scrollbar);
-        let arrival = appear(sub_id(&self.id, "appear"), self.motion, 0, 1);
+        let scroll = if sized {
+            own.base_handle().clone()
+        } else {
+            handle.0.borrow().base_handle.clone()
+        };
+        let horizontal = self.horizontal;
+        let appear_id = sub_id(&self.id, "appear");
+        let bar = if horizontal {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .child(KitScrollbar::horizontal(&own))
+                .into_any_element()
+        } else {
+            Scrollbar::new(sub_id(&self.id, "scrollbar"), &scroll)
+                .style(self.scrollbar)
+                .into_any_element()
+        };
+        let list = if sized {
+            let per = self.sizes.unwrap_or_else(|| {
+                let each = if horizontal { 120.0 } else { 30.0 };
+                Rc::new(move |_| each)
+            });
+            let sizes: Rc<Vec<gpui::Size<Pixels>>> = Rc::new(
+                (0..self.count)
+                    .map(|ix| {
+                        let v = px(per(ix));
+                        if horizontal { size(v, px(0.0)) } else { size(px(0.0), v) }
+                    })
+                    .collect(),
+            );
+            let drawn = sizes.clone();
+            let view = keyed(sub_id(&self.id, "view"), window, cx, || VirtualView);
+            let draw = move |_: &mut VirtualView,
+                             range: std::ops::Range<usize>,
+                             window: &mut Window,
+                             cx: &mut Context<VirtualView>| {
+                range
+                    .map(|ix| {
+                        div()
+                            .map(|d| {
+                                if horizontal {
+                                    d.h_full().w(drawn[ix].width)
+                                } else {
+                                    d.w_full().h(drawn[ix].height)
+                                }
+                            })
+                            .child(item(ix, window, cx))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let list = if horizontal {
+                h_virtual_list(view, self.id, sizes, draw)
+            } else {
+                v_virtual_list(view, self.id, sizes, draw)
+            };
+            list.track_scroll(&own)
+                .w_full()
+                .h(px(self.height))
+                .into_any_element()
+        } else {
+            uniform_list(self.id.clone(), self.count, move |range, window, cx| {
+                range.map(|ix| item(ix, window, cx)).collect::<Vec<_>>()
+            })
+            .track_scroll(&handle)
+            .w_full()
+            .h(px(self.height))
+            .into_any_element()
+        };
+        let arrival = appear(appear_id, self.motion, 0, 1);
         let frame = div()
             .relative()
             .flex_none()
@@ -716,14 +926,7 @@ impl RenderOnce for VirtualList {
             .rounded(px(self.radius.unwrap_or(t.radius)))
             .when(self.bordered, |d| d.border_1().border_color(t.border))
             .bg(t.surface)
-            .child(
-                uniform_list(self.id, self.count, move |range, window, cx| {
-                    range.map(|ix| item(ix, window, cx)).collect::<Vec<_>>()
-                })
-                .track_scroll(&handle)
-                .w_full()
-                .h(px(self.height)),
-            )
+            .child(list)
             .child(bar);
         arrival.child(frame)
     }
@@ -731,6 +934,7 @@ impl RenderOnce for VirtualList {
 
 // ---------------------------------------------------------------- Tree and FileTree
 
+/// One node of a [`Tree`].
 #[derive(Clone)]
 pub struct TreeNode {
     id: SharedString,
@@ -738,9 +942,12 @@ pub struct TreeNode {
     icon: Option<SharedString>,
     detail: Option<SharedString>,
     children: Vec<TreeNode>,
+    folder: bool,
+    disabled: bool,
 }
 
 impl TreeNode {
+    /// A node known by `id` in events, showing `label`.
     pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
         TreeNode {
             id: id.into(),
@@ -748,9 +955,12 @@ impl TreeNode {
             icon: None,
             detail: None,
             children: Vec::new(),
+            folder: false,
+            disabled: false,
         }
     }
 
+    /// An icon before the label; `"folder"` opens when the node does.
     pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
         self.icon = Some(icon.into());
         self
@@ -762,40 +972,151 @@ impl TreeNode {
         self
     }
 
+    /// Put a node inside this one.
     pub fn child(mut self, child: TreeNode) -> Self {
         self.children.push(child);
         self
+    }
+
+    /// A branch even with nothing in it: an empty folder.
+    pub fn folder(mut self) -> Self {
+        self.folder = true;
+        self
+    }
+
+    /// Shown faded; cannot be picked, opened or closed.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// The id.
+    pub fn id(&self) -> &SharedString {
+        &self.id
+    }
+
+    /// The label.
+    pub fn label(&self) -> &SharedString {
+        &self.label
+    }
+
+    fn branch(&self) -> bool {
+        self.folder || !self.children.is_empty()
+    }
+
+    /// The node without what is inside it.
+    fn leaf_copy(&self) -> TreeNode {
+        TreeNode {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            icon: self.icon.clone(),
+            detail: self.detail.clone(),
+            children: Vec::new(),
+            folder: self.branch(),
+            disabled: self.disabled,
+        }
+    }
+}
+
+/// How a row of a [`Tree`] stands, for [`Tree::render_row`].
+#[derive(Clone, Copy, Debug)]
+pub struct TreeRowState {
+    /// 0 at the top.
+    pub depth: usize,
+    pub branch: bool,
+    pub open: bool,
+    pub selected: bool,
+    pub disabled: bool,
+}
+
+/// A row on show.
+#[derive(Clone)]
+struct Flat {
+    node: TreeNode,
+    depth: usize,
+    parent: Option<usize>,
+}
+
+fn flatten(
+    nodes: &[TreeNode],
+    open: &HashSet<SharedString>,
+    depth: usize,
+    parent: Option<usize>,
+    out: &mut Vec<Flat>,
+) {
+    for node in nodes {
+        let at = out.len();
+        out.push(Flat {
+            node: node.leaf_copy(),
+            depth,
+            parent,
+        });
+        if node.branch() && open.contains(&node.id) {
+            flatten(&node.children, open, depth + 1, Some(at), out);
+        }
     }
 }
 
 struct TreeState {
     open: HashSet<SharedString>,
-    selected: Option<SharedString>,
+    selected: BTreeSet<SharedString>,
+    /// Where the keyboard is, and where a shift selection started.
+    cursor: Option<SharedString>,
+    anchor: Option<SharedString>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    menu: (bool, Point<Pixels>, Rc<Vec<MenuItem>>),
+}
+
+type TreeMenus = Rc<dyn Fn(&SharedString, &mut Window, &mut App) -> Vec<MenuItem>>;
+type TreeRowDraw = Rc<dyn Fn(&TreeNode, TreeRowState, &mut Window, &mut App) -> AnyElement>;
+
+#[derive(Default)]
+struct TreeEvents {
+    on_select: Option<ValueHandler<SharedString>>,
+    on_selection: Option<ValueHandler<Vec<SharedString>>>,
+    on_toggle: Option<ValueHandler<(SharedString, bool)>>,
+    menus: Option<TreeMenus>,
+    draw: Option<TreeRowDraw>,
 }
 
 /// Nested rows that unfold.
+///
+/// Up and Down move, Right opens or steps in, Left closes or steps out, Enter opens and
+/// reports, Home and End jump. With [`Tree::multiple`], Ctrl or Shift click and Shift with
+/// the arrows select several, and Space ticks one.
 #[derive(IntoElement)]
 pub struct Tree {
     id: ElementId,
     nodes: Vec<TreeNode>,
     expanded: Vec<SharedString>,
-    on_select: Option<ValueHandler<SharedString>>,
+    open: Option<HashSet<SharedString>>,
+    selected: Option<BTreeSet<SharedString>>,
+    multiple: bool,
+    height: Option<f32>,
+    events: TreeEvents,
     density: Density,
     motion: Option<Motion>,
 }
 
 impl Tree {
+    /// An empty tree.
     pub fn new(id: impl Into<ElementId>) -> Self {
         Tree {
             id: id.into(),
             nodes: Vec::new(),
             expanded: Vec::new(),
-            on_select: None,
+            open: None,
+            selected: None,
+            multiple: false,
+            height: None,
+            events: TreeEvents::default(),
             density: Density::Cozy,
             motion: None,
         }
     }
 
+    /// Row height.
     pub fn density(mut self, density: Density) -> Self {
         self.density = density;
         self
@@ -807,6 +1128,7 @@ impl Tree {
         self
     }
 
+    /// Add a top node.
     pub fn node(mut self, node: TreeNode) -> Self {
         self.nodes.push(node);
         self
@@ -818,34 +1140,276 @@ impl Tree {
         self
     }
 
+    /// Hold the open nodes yourself; change them from [`Tree::on_toggle`].
+    pub fn open<S: Into<SharedString>>(mut self, ids: impl IntoIterator<Item = S>) -> Self {
+        self.open = Some(ids.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Called with a node's id and whether the user opened it.
+    pub fn on_toggle(
+        mut self,
+        f: impl Fn(&(SharedString, bool), &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.events.on_toggle = Some(Rc::new(f));
+        self
+    }
+
+    /// Hold the selection yourself; change it from [`Tree::on_selection`].
+    pub fn selected<S: Into<SharedString>>(mut self, ids: impl IntoIterator<Item = S>) -> Self {
+        self.selected = Some(ids.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Called with every selected id when the selection changes.
+    pub fn on_selection(
+        mut self,
+        f: impl Fn(&Vec<SharedString>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.events.on_selection = Some(Rc::new(f));
+        self
+    }
+
+    /// Allow several nodes to be selected.
+    pub fn multiple(mut self) -> Self {
+        self.multiple = true;
+        self
+    }
+
+    /// Scroll inside this height and draw only the rows in view, for very large trees.
+    /// Branches then open at once rather than unfolding.
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    /// The rows of the menu opened by right-clicking a node.
+    pub fn context_menu(
+        mut self,
+        f: impl Fn(&SharedString, &mut Window, &mut App) -> Vec<MenuItem> + 'static,
+    ) -> Self {
+        self.events.menus = Some(Rc::new(f));
+        self
+    }
+
+    /// Draw what follows the chevron yourself.
+    pub fn render_row<E: IntoElement>(
+        mut self,
+        f: impl Fn(&TreeNode, TreeRowState, &mut Window, &mut App) -> E + 'static,
+    ) -> Self {
+        self.events.draw = Some(Rc::new(
+            move |node: &TreeNode, state, window: &mut Window, cx: &mut App| {
+                f(node, state, window, cx).into_any_element()
+            },
+        ));
+        self
+    }
+
+    /// Called with the id of the node the user picks.
     pub fn on_select(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self {
-        self.on_select = Some(Rc::new(f));
+        self.events.on_select = Some(Rc::new(f));
         self
     }
 }
 
 struct TreeDraw {
     id: ElementId,
-    t: Theme,
     state: Entity<TreeState>,
     open: HashSet<SharedString>,
-    selected: Option<SharedString>,
-    on_select: Option<ValueHandler<SharedString>>,
+    selected: BTreeSet<SharedString>,
+    cursor: Option<SharedString>,
+    /// The rows on show, in order.
+    rows: Vec<Flat>,
+    events: TreeEvents,
+    multiple: bool,
+    open_held: bool,
+    selection_held: bool,
     row_height: f32,
 }
 
 impl TreeDraw {
-    fn node(&self, node: TreeNode) -> AnyElement {
-        let t = &self.t;
-        let branch = !node.children.is_empty();
-        let open = self.open.contains(&node.id);
-        let on = self.selected.as_ref() == Some(&node.id);
-        let id = sub_id(&self.id, &node.id);
-        let state = self.state.clone();
-        let on_select = self.on_select.clone();
-        let key = node.id.clone();
+    fn set_open(&self, id: &SharedString, open: bool, window: &mut Window, cx: &mut App) {
+        if !self.open_held {
+            update(&self.state, cx, |s| {
+                if open {
+                    s.open.insert(id.clone());
+                } else {
+                    s.open.remove(id);
+                }
+            });
+        }
+        if let Some(f) = &self.events.on_toggle {
+            f(&(id.clone(), open), window, cx);
+        }
+        window.refresh();
+    }
 
-        let icon = node.icon.map(|name| {
+    fn set_selected(&self, next: BTreeSet<SharedString>, window: &mut Window, cx: &mut App) {
+        if next == self.selected {
+            return;
+        }
+        let list: Vec<SharedString> = next.iter().cloned().collect();
+        if !self.selection_held {
+            update(&self.state, cx, |s| s.selected = next);
+        }
+        if let Some(f) = &self.events.on_selection {
+            f(&list, window, cx);
+        }
+        window.refresh();
+    }
+
+    fn report(&self, id: &SharedString, window: &mut Window, cx: &mut App) {
+        if let Some(f) = &self.events.on_select {
+            f(id, window, cx);
+        }
+    }
+
+    /// The enabled rows between the anchor and `to`, ends included.
+    fn range(&self, to: usize, cx: &App) -> BTreeSet<SharedString> {
+        let anchor = self.state.read(cx).anchor.clone();
+        let from = anchor
+            .and_then(|a| self.rows.iter().position(|r| r.node.id == a))
+            .unwrap_or(to);
+        self.rows[from.min(to)..=from.max(to)]
+            .iter()
+            .filter(|r| !r.node.disabled)
+            .map(|r| r.node.id.clone())
+            .collect()
+    }
+
+    fn set_cursor(&self, id: &SharedString, keep_anchor: bool, cx: &mut App) {
+        update(&self.state, cx, |s| {
+            s.cursor = Some(id.clone());
+            if !keep_anchor || s.anchor.is_none() {
+                s.anchor = Some(id.clone());
+            }
+        });
+    }
+
+    fn click(&self, flat: &Flat, e: &ClickEvent, window: &mut Window, cx: &mut App) {
+        let id = &flat.node.id;
+        let mods = e.modifiers();
+        let focus = self.state.read(cx).focus.clone();
+        window.focus(&focus, cx);
+        let at = self.rows.iter().position(|r| r.node.id == *id);
+        if self.multiple && mods.shift {
+            self.set_cursor(id, true, cx);
+            if let Some(at) = at {
+                let next = self.range(at, cx);
+                self.set_selected(next, window, cx);
+            }
+        } else if self.multiple && mods.secondary(cx) {
+            self.set_cursor(id, false, cx);
+            let mut next = self.selected.clone();
+            if !next.remove(id) {
+                next.insert(id.clone());
+            }
+            self.set_selected(next, window, cx);
+        } else {
+            self.set_cursor(id, false, cx);
+            self.set_selected(BTreeSet::from([id.clone()]), window, cx);
+            if flat.node.folder {
+                self.set_open(id, !self.open.contains(id), window, cx);
+            }
+        }
+        self.report(id, window, cx);
+    }
+
+    /// Move to the first enabled row from `from` going `step`.
+    fn go(&self, from: isize, step: isize, extend: bool, window: &mut Window, cx: &mut App) {
+        let mut at = from;
+        while at >= 0 && (at as usize) < self.rows.len() {
+            let node = &self.rows[at as usize].node;
+            if !node.disabled {
+                let id = node.id.clone();
+                self.set_cursor(&id, extend, cx);
+                self.state
+                    .read(cx)
+                    .scroll
+                    .scroll_to_item(at as usize, ScrollStrategy::Top);
+                if self.multiple && extend {
+                    let next = self.range(at as usize, cx);
+                    self.set_selected(next, window, cx);
+                } else if !self.multiple {
+                    self.set_selected(BTreeSet::from([id.clone()]), window, cx);
+                    self.report(&id, window, cx);
+                }
+                window.refresh();
+                return;
+            }
+            at += step;
+        }
+    }
+
+    fn key(&self, e: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+        let shift = e.keystroke.modifiers.shift;
+        let at = self
+            .cursor
+            .as_ref()
+            .or_else(|| self.selected.iter().next())
+            .and_then(|c| self.rows.iter().position(|r| &r.node.id == c));
+        let last = self.rows.len() as isize - 1;
+        let flat = at.map(|at| &self.rows[at]);
+        match (e.keystroke.key.as_str(), at) {
+            ("down", at) => self.go(at.map_or(0, |a| a as isize + 1), 1, shift, window, cx),
+            ("up", at) => self.go(at.map_or(last, |a| a as isize - 1), -1, shift, window, cx),
+            ("home", _) => self.go(0, 1, shift, window, cx),
+            ("end", _) => self.go(last, -1, shift, window, cx),
+            ("right", Some(at)) => {
+                let flat = &self.rows[at];
+                if flat.node.folder && !flat.node.disabled {
+                    if !self.open.contains(&flat.node.id) {
+                        self.set_open(&flat.node.id, true, window, cx);
+                    } else if self.rows.get(at + 1).is_some_and(|r| r.parent == Some(at)) {
+                        self.go(at as isize + 1, 1, false, window, cx);
+                    }
+                }
+            }
+            ("left", Some(at)) => {
+                let flat = &self.rows[at];
+                if flat.node.folder && !flat.node.disabled && self.open.contains(&flat.node.id) {
+                    self.set_open(&flat.node.id, false, window, cx);
+                } else if let Some(parent) = flat.parent {
+                    self.go(parent as isize, -1, false, window, cx);
+                }
+            }
+            ("enter", Some(_)) | ("space", Some(_)) => {
+                let Some(flat) = flat else { return false };
+                let id = &flat.node.id;
+                if flat.node.disabled {
+                    return true;
+                }
+                if e.keystroke.key == "space" && self.multiple {
+                    let mut next = self.selected.clone();
+                    if !next.remove(id) {
+                        next.insert(id.clone());
+                    }
+                    self.set_selected(next, window, cx);
+                    return true;
+                }
+                if flat.node.folder {
+                    self.set_open(id, !self.open.contains(id), window, cx);
+                }
+                self.set_selected(BTreeSet::from([id.clone()]), window, cx);
+                self.report(id, window, cx);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn row(self: &Rc<Self>, flat: Flat, window: &mut Window, cx: &mut App) -> gpui::Stateful<gpui::Div> {
+        let t = cx.theme().clone();
+        let node = &flat.node;
+        let branch = node.folder;
+        let open = branch && self.open.contains(&node.id);
+        let on = self.selected.contains(&node.id);
+        let focused = self.state.read(cx).focus.is_focused(window);
+        let at_cursor = focused && self.cursor.as_ref() == Some(&node.id) && window.last_input_was_keyboard();
+        let disabled = node.disabled;
+        let id = sub_id(&self.id, &node.id);
+
+        let icon = node.icon.clone().map(|name| {
             if open && name.as_ref() == "folder" {
                 SharedString::from("folder-open")
             } else {
@@ -861,7 +1425,7 @@ impl TreeDraw {
             ))
         });
         let row = div()
-            .id(id.clone())
+            .id(id)
             .flex()
             .flex_none()
             .items_center()
@@ -869,48 +1433,95 @@ impl TreeDraw {
             .h(px(self.row_height))
             .px_2()
             .rounded(px(6.0))
-            .cursor_pointer()
+            .border_1()
+            .border_color(if at_cursor { t.accent } else { t.accent.opacity(0.0) })
             .when(on, |d| d.bg(t.soft(Tone::Accent)))
-            .when(!on, |d| d.hover(|s| s.bg(t.surface_raised)))
-            .child(chevron)
-            .when_some(icon, |d, name| {
-                let color = if on || (branch && open) {
-                    t.accent
-                } else {
-                    t.fg_muted
+            .when(disabled, |d| d.opacity(0.45))
+            .when(!disabled, |d| d.cursor_pointer())
+            .when(!on && !disabled, |d| d.hover(|s| s.bg(t.surface_raised)))
+            .child(chevron);
+        let row = match &self.events.draw {
+            Some(draw) => {
+                let state = TreeRowState {
+                    depth: flat.depth,
+                    branch,
+                    open,
+                    selected: on,
+                    disabled,
                 };
-                d.child(Icon::new(name).size(14.0).color(color))
-            })
-            .child(div().flex_1().min_w_0().truncate().child(node.label))
-            .when_some(node.detail, |d, detail| {
-                d.child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(detail))
-            })
-            .on_click(move |_, window, cx| {
-                update(&state, cx, |s| {
-                    s.selected = Some(key.clone());
-                    if branch && !s.open.remove(&key) {
-                        s.open.insert(key.clone());
+                row.child(div().flex_1().min_w_0().child(draw(node, state, window, cx)))
+            }
+            None => row
+                .when_some(icon, |d, name| {
+                    let color = if on || open { t.accent } else { t.fg_muted };
+                    d.child(Icon::new(name).size(14.0).color(color))
+                })
+                .child(div().flex_1().min_w_0().truncate().child(node.label.clone()))
+                .when_some(node.detail.clone(), |d, detail| {
+                    d.child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(detail))
+                }),
+        };
+        if disabled {
+            return row;
+        }
+        let menus = self.events.menus.clone();
+        let draw = self.clone();
+        let context = self.clone();
+        let target = flat.clone();
+        row.on_click(move |e, window, cx| draw.click(&target, e, window, cx))
+            .when_some(menus, |d, menus| {
+                d.on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, window, cx| {
+                    let id = &flat.node.id;
+                    // A right click on a node outside the selection moves the selection to it.
+                    if !context.selected.contains(id) {
+                        context.set_cursor(id, false, cx);
+                        context.set_selected(BTreeSet::from([id.clone()]), window, cx);
                     }
-                });
-                if let Some(f) = &on_select {
-                    f(&key, window, cx);
-                }
-            });
+                    let items = menus(id, window, cx);
+                    if !items.is_empty() {
+                        let at = e.position;
+                        update(&context.state, cx, |s| s.menu = (true, at, Rc::new(items)));
+                        window.refresh();
+                    }
+                })
+            })
+    }
 
-        let mut out = div().flex().flex_col().flex_none().child(row);
-        if branch {
-            let children: Vec<AnyElement> = node.children.into_iter().map(|c| self.node(c)).collect();
+    /// A row with everything inside it, unfolding.
+    fn node(
+        self: &Rc<Self>,
+        node: &TreeNode,
+        depth: usize,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let open = self.open.contains(&node.id);
+        let flat = Flat {
+            node: node.leaf_copy(),
+            depth,
+            parent: None,
+        };
+        let mut out = div().flex().flex_col().flex_none().child(self.row(flat, window, cx));
+        if !node.children.is_empty() {
+            let children: Vec<AnyElement> = node
+                .children
+                .iter()
+                .map(|c| self.node(c, depth + 1, t, window, cx))
+                .collect();
             out = out.child(
-                Collapsible::new(sub_id(&id, "children")).open(open).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .ml(px(14.0))
-                        .pl(px(6.0))
-                        .border_l_1()
-                        .border_color(t.border)
-                        .children(children),
-                ),
+                Collapsible::new(sub_id(&sub_id(&self.id, &node.id), "children"))
+                    .open(open)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .ml(px(14.0))
+                            .pl(px(6.0))
+                            .border_l_1()
+                            .border_color(t.border)
+                            .children(children),
+                    ),
             );
         }
         out.into_any_element()
@@ -919,43 +1530,114 @@ impl TreeDraw {
 
 impl RenderOnce for Tree {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
         let expanded = self.expanded;
+        let focus = cx.focus_handle().tab_stop(true);
         let state = keyed(sub_id(&self.id, "tree"), window, cx, move || TreeState {
             open: expanded.into_iter().collect(),
-            selected: None,
+            selected: BTreeSet::new(),
+            cursor: None,
+            anchor: None,
+            focus,
+            scroll: UniformListScrollHandle::new(),
+            menu: (false, Point::default(), Rc::default()),
         });
         let draw = {
             let s = state.read(cx);
-            TreeDraw {
+            let (open_held, selection_held) = (self.open.is_some(), self.selected.is_some());
+            let open = self.open.unwrap_or_else(|| s.open.clone());
+            let mut rows = Vec::new();
+            flatten(&self.nodes, &open, 0, None, &mut rows);
+            Rc::new(TreeDraw {
                 id: self.id.clone(),
-                t: cx.theme().clone(),
                 state: state.clone(),
-                open: s.open.clone(),
-                selected: s.selected.clone(),
-                on_select: self.on_select,
+                open,
+                selected: self.selected.unwrap_or_else(|| s.selected.clone()),
+                cursor: s.cursor.clone(),
+                rows,
+                events: self.events,
+                multiple: self.multiple,
+                open_held,
+                selection_held,
                 row_height: self.density.pick(24.0, 28.0, 36.0),
-            }
-        };
-        let how = self.motion.unwrap_or_else(|| defaults(cx));
-        let view = on_view(&self.id, window, cx);
-        let count = self.nodes.len();
-        let rows: Vec<_> = self
-            .nodes
-            .into_iter()
-            .enumerate()
-            .map(|(ix, n)| {
-                let slot = div().relative().flex().flex_col().child(draw.node(n));
-                arrive(&view, how, format!("node-{ix}"), ix, count, slot)
             })
-            .collect();
-        div()
+        };
+        let (focus, scroll, menu_open, menu_at, menu_items) = {
+            let s = state.read(cx);
+            (s.focus.clone(), s.scroll.clone(), s.menu.0, s.menu.1, s.menu.2.clone())
+        };
+        let close: Handler = {
+            let state = state.clone();
+            Rc::new(move |_, cx| update(&state, cx, |s| s.menu.0 = false))
+        };
+        let popup = menu(
+            &self.id,
+            menu_open,
+            MenuAnchor::At(menu_at),
+            Bounds::default(),
+            menu_items,
+            close,
+            None,
+            window,
+            cx,
+        );
+        let keys = draw.clone();
+        let frame = div()
+            .id(sub_id(&self.id, "frame"))
+            .track_focus(&focus)
             .relative()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
-            .child(view.probe())
-            .children(rows)
+            .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                if keys.key(e, window, cx) {
+                    cx.stop_propagation();
+                }
+            });
+
+        if let Some(height) = self.height {
+            let bar_handle = scroll.0.borrow().base_handle.clone();
+            let listed = draw.clone();
+            let list = uniform_list(sub_id(&self.id, "rows"), draw.rows.len(), move |range, window, cx| {
+                range
+                    .map(|ix| {
+                        let flat = listed.rows[ix].clone();
+                        let indent = flat.depth as f32 * 20.0;
+                        div()
+                            .w_full()
+                            .pl(px(indent))
+                            .child(listed.row(flat, window, cx))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .track_scroll(&scroll)
+            .w_full()
+            .h(px(height));
+            return frame
+                .h(px(height))
+                .child(list)
+                .child(Scrollbar::new(sub_id(&self.id, "scrollbar"), &bar_handle))
+                .children(popup);
+        }
+
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let count = self.nodes.len();
+        let rows: Vec<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(ix, n)| {
+                let slot = div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .child(draw.node(n, 0, &t, window, cx));
+                arrive(&view, how, format!("node-{ix}"), ix, count, slot)
+            })
+            .collect();
+        frame.child(view.probe()).children(rows).children(popup)
     }
 }
 
@@ -983,21 +1665,34 @@ fn insert_path(nodes: &mut Vec<TreeNode>, parts: &[&str], prefix: &str) {
     let at = match nodes.iter().position(|n| n.label.as_ref() == *head) {
         Some(at) => at,
         None => {
-            let icon = if rest.is_empty() {
-                file_icon(head)
-            } else {
-                "folder"
-            };
-            nodes.push(TreeNode::new(path.clone(), head.to_string()).icon(icon));
+            let folder = !rest.is_empty();
+            let icon = if folder { "folder" } else { file_icon(head) };
+            let mut node = TreeNode::new(path.clone(), head.to_string()).icon(icon);
+            node.folder = folder;
+            nodes.push(node);
             nodes.len() - 1
         }
     };
     insert_path(&mut nodes[at].children, rest, &path);
 }
 
+fn mark_folder(nodes: &mut [TreeNode], parts: &[&str]) {
+    let Some((head, rest)) = parts.split_first() else {
+        return;
+    };
+    if let Some(node) = nodes.iter_mut().find(|n| n.label.as_ref() == *head) {
+        if rest.is_empty() {
+            node.folder = true;
+            node.icon = Some("folder".into());
+        } else {
+            mark_folder(&mut node.children, rest);
+        }
+    }
+}
+
 fn sort_files(nodes: &mut [TreeNode]) {
     nodes.sort_by(|a, b| {
-        (a.children.is_empty(), a.label.to_lowercase()).cmp(&(b.children.is_empty(), b.label.to_lowercase()))
+        (!a.branch(), a.label.to_lowercase()).cmp(&(!b.branch(), b.label.to_lowercase()))
     });
     for node in nodes {
         sort_files(&mut node.children);
@@ -1012,6 +1707,7 @@ pub struct FileTree {
 }
 
 impl FileTree {
+    /// An empty file tree.
     pub fn new(id: impl Into<ElementId>) -> Self {
         FileTree {
             tree: Tree::new(id),
@@ -1019,16 +1715,19 @@ impl FileTree {
         }
     }
 
+    /// Row height.
     pub fn density(mut self, density: Density) -> Self {
         self.tree = self.tree.density(density);
         self
     }
 
+    /// How the top rows arrive.
     pub fn motion(mut self, motion: Motion) -> Self {
         self.tree = self.tree.motion(motion);
         self
     }
 
+    /// Add files by path; a path ending in `/` is a folder, which may be empty.
     pub fn paths<S: Into<SharedString>>(mut self, paths: impl IntoIterator<Item = S>) -> Self {
         self.paths.extend(paths.into_iter().map(Into::into));
         self
@@ -1040,8 +1739,15 @@ impl FileTree {
         self
     }
 
+    /// Called with the path the user picks.
     pub fn on_select(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self {
         self.tree = self.tree.on_select(f);
+        self
+    }
+
+    /// Any other [`Tree`] setting: `.tree(|t| t.multiple().height(200.0))`.
+    pub fn tree(mut self, f: impl FnOnce(Tree) -> Tree) -> Self {
+        self.tree = f(self.tree);
         self
     }
 }
@@ -1052,6 +1758,9 @@ impl RenderOnce for FileTree {
         for path in &self.paths {
             let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
             insert_path(&mut nodes, &parts, "");
+            if path.ends_with('/') {
+                mark_folder(&mut nodes, &parts);
+            }
         }
         sort_files(&mut nodes);
         let mut tree = self.tree;
@@ -1232,35 +1941,77 @@ impl RenderOnce for Timeline {
 
 // ---------------------------------------------------------------- Descriptions
 
+enum DescribedValue {
+    Text(SharedString),
+    Element(AnyElement),
+}
+
 /// Labelled values in columns.
 #[derive(IntoElement)]
 pub struct Descriptions {
     cols: u16,
     bordered: bool,
-    items: Vec<(SharedString, SharedString, u16)>,
+    horizontal: bool,
+    label_width: f32,
+    items: Vec<(SharedString, DescribedValue, u16)>,
 }
 
 impl Descriptions {
+    /// Labelled values in `cols` columns.
     pub fn new(cols: u16) -> Self {
         Descriptions {
             cols: cols.max(1),
             bordered: false,
+            horizontal: false,
+            label_width: 96.0,
             items: Vec::new(),
         }
     }
 
+    /// Lines around the values.
     pub fn bordered(mut self) -> Self {
         self.bordered = true;
         self
     }
 
+    /// Put each label beside its value instead of above it.
+    pub fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        self
+    }
+
+    /// Width of the labels when [`Descriptions::horizontal`].
+    pub fn label_width(mut self, width: f32) -> Self {
+        self.label_width = width;
+        self
+    }
+
+    /// A label and its text.
     pub fn item(self, label: impl Into<SharedString>, value: impl Into<SharedString>) -> Self {
         self.wide(label, value, 1)
     }
 
     /// An item across several columns.
     pub fn wide(mut self, label: impl Into<SharedString>, value: impl Into<SharedString>, span: u16) -> Self {
-        self.items.push((label.into(), value.into(), span.max(1)));
+        self.items
+            .push((label.into(), DescribedValue::Text(value.into()), span.max(1)));
+        self
+    }
+
+    /// A label and an element of your own, such as a badge.
+    pub fn element(self, label: impl Into<SharedString>, value: impl IntoElement) -> Self {
+        self.wide_element(label, value, 1)
+    }
+
+    /// An element across several columns.
+    pub fn wide_element(
+        mut self,
+        label: impl Into<SharedString>,
+        value: impl IntoElement,
+        span: u16,
+    ) -> Self {
+        let value = DescribedValue::Element(value.into_any_element());
+        self.items.push((label.into(), value, span.max(1)));
         self
     }
 }
@@ -1269,6 +2020,7 @@ impl RenderOnce for Descriptions {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let (cols, bordered) = (self.cols, self.bordered);
+        let (horizontal, label_width) = (self.horizontal, self.label_width);
         div()
             .grid()
             .grid_cols(cols)
@@ -1278,17 +2030,29 @@ impl RenderOnce for Descriptions {
                 d.rounded(px(t.radius)).border_1().border_color(t.border)
             })
             .children(self.items.into_iter().map(|(name, value, span)| {
+                let name = div().text_size(px(11.0)).text_color(t.fg_subtle).child(name);
+                let value = match value {
+                    DescribedValue::Text(text) => div().child(text),
+                    DescribedValue::Element(element) => div().flex().child(element),
+                };
                 div()
                     .flex()
-                    .flex_col()
                     .gap_1()
                     .min_w_0()
                     .col_span(span.min(cols))
                     .when(bordered, |d| {
                         d.px_3().py_2().border_b_1().border_r_1().border_color(t.border)
                     })
-                    .child(div().text_size(px(11.0)).text_color(t.fg_subtle).child(name))
-                    .child(value)
+                    .map(|d| {
+                        if horizontal {
+                            d.items_center()
+                                .gap_3()
+                                .child(name.w(px(label_width)).flex_none())
+                                .child(value.flex_1().min_w_0())
+                        } else {
+                            d.flex_col().child(name).child(value)
+                        }
+                    })
             }))
     }
 }

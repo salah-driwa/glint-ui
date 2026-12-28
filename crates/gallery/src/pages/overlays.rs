@@ -40,6 +40,24 @@ pub fn demos() -> Vec<Demo> {
         demo("NotificationBanner", "Folds away when closed", banner),
         demo("Tour", "A spotlight that glides between targets", tour),
         demo("Lightbox", "A full-window viewer with arrow keys", lightbox),
+        demo(
+            "Dialog from code",
+            "open_dialog and DialogHost; this one only its button can close",
+            dialog_from_code,
+        ),
+        demo("AlertDialog, one button", "A notice with its own content", alert_single),
+        demo("Drawer footer", "Actions at the bottom, page left usable", drawer_footer),
+        demo("Popover, controlled", "Your state says when it is open", popover_controlled),
+        demo(
+            "CommandPalette, inline",
+            "In the page, with keywords, disabled rows and async results",
+            palette_inline,
+        ),
+        demo(
+            "Toast ids",
+            "Update in place, stay until closed, click, clear",
+            toast_ids,
+        ),
     ]
 }
 
@@ -596,5 +614,121 @@ fn lightbox(window: &mut Window, cx: &mut App) -> AnyElement {
                 })
                 .on_close(set(&state, false)),
         )
+        .into_any_element()
+}
+
+fn dialog_from_code(_: &mut Window, _: &mut App) -> AnyElement {
+    row()
+        .child(trigger("code-dialog", "Open from code").on_click(|_, _, cx| {
+            open_dialog("terms", cx, |dialog, _, _| {
+                dialog
+                    .title("Accept the terms")
+                    .description("Escape and clicks outside do nothing here.")
+                    .dismissible(false)
+                    .footer(
+                        Button::new("accept")
+                            .label("Accept")
+                            .on_click(|_, window, cx| close_dialog("terms", window, cx)),
+                    )
+            })
+        }))
+        .child(DialogHost::new("dialogs"))
+        .into_any_element()
+}
+
+fn alert_single(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (open, state) = flag("open", window, cx);
+    row()
+        .child(opener("open-notice", "Show a notice", &state))
+        .child(
+            AlertDialog::new("notice")
+                .single()
+                .open(open)
+                .title("Export finished")
+                .confirm_label("Got it")
+                .child(div().text_size(px(12.0)).child("3 files were written."))
+                .on_confirm(set(&state, false)),
+        )
+        .into_any_element()
+}
+
+fn drawer_footer(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (open, state) = flag("open", window, cx);
+    let done = set(&state, false);
+    let (dim, dims) = toggle("dim", "Dim the page", false, window, cx);
+    row()
+        .child(opener("open-filters", "Filters", &state))
+        .child(dims)
+        .child(
+            Drawer::new("filters")
+                .open(open)
+                .overlay(dim)
+                .title("Filters")
+                .on_close(set(&state, false))
+                .child("The list behind stays usable when the page is not dimmed.")
+                .footer(
+                    Button::new("apply")
+                        .label("Apply")
+                        .on_click(move |_, window, cx| done(window, cx)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn popover_controlled(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (open, state) = flag("open", window, cx);
+    row()
+        .child(
+            Popover::new("controlled")
+                .open(open)
+                .on_open_change(move |to, _, cx| {
+                    let to = *to;
+                    update(&state, cx, |s| *s = to);
+                })
+                .trigger(trigger("controlled-trigger", "Details"))
+                .content(|_, _, _| div().child("Opened by your state.").into_any_element()),
+        )
+        .child(label(if open { "open" } else { "closed" }, cx))
+        .into_any_element()
+}
+
+fn palette_inline(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (loading, loads) = toggle("searching", "Searching", false, window, cx);
+    column()
+        .w(px(360.0))
+        .child(loads)
+        .child(
+            CommandPalette::new("inline")
+                .inline()
+                .loading(loading)
+                .placeholder("Try \"dark\"...")
+                .commands(vec![
+                    Command::new("Toggle theme")
+                        .icon("sun")
+                        .keywords(["dark", "light"]),
+                    Command::new("New project").icon("plus"),
+                    Command::new("Publish").icon("sparkles").disabled(true),
+                    Command::new("Open settings").icon("settings"),
+                ]),
+        )
+        .into_any_element()
+}
+
+fn toast_ids(_: &mut Window, _: &mut App) -> AnyElement {
+    row()
+        .child(trigger("upload", "Start upload").on_click(|_, window, cx| {
+            let note = Toast::new("Uploading...").id("upload").persistent();
+            toast(note, window, cx)
+        }))
+        .child(trigger("uploaded", "Finish it").on_click(|_, window, cx| {
+            let note = Toast::new("Uploaded")
+                .id("upload")
+                .tone(Tone::Success)
+                .description("Click to dismiss")
+                .on_click(|_, _| {});
+            toast(note, window, cx)
+        }))
+        .child(trigger("clear", "Clear all").on_click(|_, window, cx| clear_toasts(window, cx)))
+        .child(ToastStack::new("id-toasts").max(3))
         .into_any_element()
 }

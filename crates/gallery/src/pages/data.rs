@@ -1,6 +1,8 @@
 use glint::components::workbench::Picture;
+use std::rc::Rc;
+
 use glint::{
-    components::{button::*, data::*, layout::CardVariant},
+    components::{button::*, data::*, datatable::*, layout::CardVariant, list::*, overlays::MenuItem},
     prelude::*,
     state::{keyed, update},
 };
@@ -12,7 +14,12 @@ pub fn demos() -> Vec<Demo> {
     vec![
         demo("Table", "Sort, select, sticky header", table),
         demo("DataTable", "Filter and pages", data_table),
+        demo("DataGrid", "Resize, move, freeze, tick and export", data_grid),
+        demo("DataGridRemote", "A million rows, sorted and paged by the app", data_grid_remote),
+        demo("List", "Sections, search and arrow keys", list),
         demo("VirtualList", "Ten thousand rows", virtual_list),
+        demo("VirtualSizes", "Uneven rows, sideways, following the end", virtual_sizes),
+        demo("TreeExplorer", "A large tree with menus and several selected", tree_explorer),
         demo("Tree", "Nested rows that unfold", tree),
         demo("FileTree", "Built from paths", file_tree),
         demo("Timeline", "Events arriving in turn", timeline),
@@ -247,6 +254,15 @@ fn descriptions(_window: &mut Window, cx: &mut App) -> AnyElement {
         )
         .child(label("plain", cx))
         .child(Descriptions::new(2).item("Plan", "Team").item("Seats", "14"))
+        .child(label("elements, side by side", cx))
+        .child(
+            Descriptions::new(2)
+                .bordered()
+                .horizontal()
+                .element("Status", Badge::new("Live").tone(Tone::Success).dot())
+                .element("Keys", Kbd::combo(["Ctrl", "K"]))
+                .wide("Note", "Values can be any element", 2),
+        )
         .into_any_element()
 }
 
@@ -563,5 +579,315 @@ fn pictures(_: &mut Window, _: &mut App) -> AnyElement {
     row()
         .child(Picture::new("art", art).size(240.0, 160.0).caption("Loaded"))
         .child(Picture::new("gone", "no-such-picture.png").size(160.0, 160.0).caption("Fallback"))
+        .into_any_element()
+}
+
+fn data_grid(window: &mut Window, cx: &mut App) -> AnyElement {
+    let note = keyed("grid-note", window, cx, || SharedString::from("Right-click or double-click a row"));
+    let csv = keyed("grid-csv", window, cx, || false);
+    let (striped, stripes) = toggle("striped", "Striped", false, window, cx);
+    let columns = [
+        Column::new("Name").key("name").width(180.0).frozen().sortable(),
+        Column::new("Team").key("team").width(140.0).sortable(),
+        Column::new("Commits")
+            .key("commits")
+            .width(110.0)
+            .align(ColumnAlign::Right)
+            .sortable(),
+        Column::new("Status").key("status").width(130.0),
+        Column::new("Office").key("office").width(160.0),
+        Column::new("Since").key("since").width(110.0),
+    ];
+    let cells = |ix: usize| {
+        let (name, team, commits) = PEOPLE[ix];
+        let tone = [Tone::Success, Tone::Warning, Tone::Info][ix % 3];
+        let status = ["Active", "Away", "New"][ix % 3];
+        [
+            Cell::from(name),
+            team.into(),
+            Cell::from(commits),
+            Cell::custom(status, move |_, _| Badge::new(status).tone(tone).dot()),
+            ["London", "Zurich", "New York"][ix % 3].into(),
+            (2010 + ix).to_string().into(),
+        ]
+    };
+    let (opened, menued, picked) = (note.clone(), note.clone(), note.clone());
+    let mut grid = DataGrid::new("people-grid")
+        .selectable()
+        .striped(striped)
+        .height(280.0)
+        .on_select(move |keys, _, cx| {
+            let text = format!("Selected: {}", keys.join(", "));
+            update(&picked, cx, |n| *n = text.into());
+        })
+        .on_open(move |key, _, cx| {
+            let text = format!("Opened {key}");
+            update(&opened, cx, |n| *n = text.into());
+        })
+        .context_menu(move |key, _, _| {
+            let (note, key) = (menued.clone(), key.clone());
+            vec![MenuItem::new("Say hello").icon("hand").on_select(move |_, cx| {
+                let text = format!("Hello, {key}");
+                update(&note, cx, |n| *n = text.into());
+            })]
+        });
+    for column in columns.clone() {
+        grid = grid.column(column);
+    }
+    for (ix, person) in PEOPLE.iter().enumerate() {
+        grid = grid.row(person.0, cells(ix));
+    }
+    let text = note.read(cx).clone();
+    let shown = *csv.read(cx);
+    column()
+        .child(stripes)
+        .child(grid)
+        .child(label(text, cx))
+        .child(
+            row().child(
+                Button::new("export")
+                    .label("Export CSV")
+                    .variant(ButtonVariant::Outline)
+                    .size(Size::Sm)
+                    .on_click(move |_, _, cx| update(&csv, cx, |s| *s = !*s)),
+            ),
+        )
+        .when(shown, |d| {
+            let code = to_csv(&columns, &People);
+            d.child(CodeBlock::new("grid-csv-text", code).max_height(160.0))
+        })
+        .into_any_element()
+}
+
+struct People;
+
+impl GridSource for People {
+    fn rows(&self) -> usize {
+        PEOPLE.len()
+    }
+
+    fn cell(&self, row: usize, column: &str) -> Cell {
+        let (name, team, commits) = PEOPLE[row];
+        match column {
+            "name" => name.into(),
+            "team" => team.into(),
+            "commits" => Cell::from(commits),
+            _ => "".into(),
+        }
+    }
+}
+
+/// Stands for a server: it only makes the rows asked for, in the order asked for.
+struct Orders {
+    total: usize,
+    first: usize,
+    count: usize,
+    ascending: bool,
+}
+
+impl GridSource for Orders {
+    fn rows(&self) -> usize {
+        self.count
+    }
+
+    fn key(&self, row: usize) -> SharedString {
+        format!("#{}", self.number(row)).into()
+    }
+
+    fn cell(&self, row: usize, column: &str) -> Cell {
+        let n = self.number(row);
+        match column {
+            "Order" => Cell::from(n as f64),
+            "Customer" => PEOPLE[n % PEOPLE.len()].0.into(),
+            _ => Cell::from(((n * 37) % 900 + 20) as f64),
+        }
+    }
+}
+
+impl Orders {
+    fn number(&self, row: usize) -> usize {
+        let at = self.first + row;
+        if self.ascending { at + 1 } else { self.total - at }
+    }
+}
+
+fn data_grid_remote(window: &mut Window, cx: &mut App) -> AnyElement {
+    const TOTAL: usize = 1_000_000;
+    const PAGE: usize = 10_000;
+    let state = keyed("remote", window, cx, || (1usize, true));
+    let (loading, loadings) = toggle("loading", "Loading", false, window, cx);
+    let (none, nones) = toggle("none", "No results", false, window, cx);
+    let (page, ascending) = *state.read(cx);
+    let (sorted, paged) = (state.clone(), state.clone());
+    let source = Orders {
+        total: TOTAL,
+        first: (page - 1) * PAGE,
+        count: if none { 0 } else { PAGE },
+        ascending,
+    };
+    let grid = DataGrid::new("orders-grid")
+        .column(Column::new("Order").width(130.0).sortable())
+        .column(Column::new("Customer").width(220.0))
+        .column(Column::new("Total").width(120.0).align(ColumnAlign::Right))
+        .source(Rc::new(source))
+        .height(260.0)
+        .density(Density::Compact)
+        .loading(loading)
+        .sort(Some(GridSort::new("Order", ascending)))
+        .on_sort(move |sort, _, cx| {
+            let up = sort.as_ref().is_none_or(|s| s.ascending);
+            update(&sorted, cx, |s| *s = (1, up));
+        })
+        .page(page, TOTAL / PAGE)
+        .on_page(move |page, _, cx| {
+            let page = *page;
+            update(&paged, cx, |s| s.0 = page);
+        })
+        .empty(|_, _| div().child("No orders match"));
+    column()
+        .child(row().child(loadings).child(nones))
+        .child(grid)
+        .into_any_element()
+}
+
+fn list(window: &mut Window, cx: &mut App) -> AnyElement {
+    let note = keyed("list-note", window, cx, || SharedString::from("Arrows move, Enter confirms"));
+    let confirmed = note.clone();
+    let text = note.read(cx).clone();
+    column()
+        .w(px(340.0))
+        .child(
+            List::new("commands")
+                .searchable()
+                .height(240.0)
+                .section(
+                    "People",
+                    PEOPLE.iter().map(|p| ListRow::new(p.0, p.0).icon("user").detail(p.1)),
+                )
+                .lazy(Some("Tickets".into()), 5_000, |ix| {
+                    ListRow::new(format!("T-{ix}"), format!("Ticket {ix}"))
+                        .icon("ticket")
+                        .disabled(ix % 7 == 3)
+                })
+                .on_confirm(move |key, _, cx| {
+                    let text = format!("Confirmed {key}");
+                    update(&confirmed, cx, |n| *n = text.into());
+                }),
+        )
+        .child(label(text, cx))
+        .into_any_element()
+}
+
+fn virtual_sizes(window: &mut Window, cx: &mut App) -> AnyElement {
+    let lines = keyed("log", window, cx, || 30usize);
+    let count = *lines.read(cx);
+    let handle = keyed("log-handle", window, cx, VirtualHandle::new).read(cx).clone();
+    let top = handle.clone();
+    let line = |ix: usize, cx: &App| {
+        div()
+            .size_full()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(format!("Line {}", ix + 1))
+    };
+    column()
+        .child(
+            row()
+                .child(
+                    Button::new("more")
+                        .label("Add a line")
+                        .variant(ButtonVariant::Outline)
+                        .size(Size::Sm)
+                        .on_click(move |_, _, cx| update(&lines, cx, |n| *n += 1)),
+                )
+                .child(
+                    Button::new("top")
+                        .label("To the top")
+                        .variant(ButtonVariant::Ghost)
+                        .size(Size::Sm)
+                        .on_click(move |_, window, _| {
+                            top.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                            window.refresh();
+                        }),
+                ),
+        )
+        .child(
+            VirtualList::new("log-list", count, move |ix, _, cx| line(ix, cx))
+                .item_sizes(|ix| if ix % 5 == 0 { 52.0 } else { 28.0 })
+                .handle(&handle)
+                .follow_end()
+                .height(180.0),
+        )
+        .child(label("sideways", cx))
+        .child(
+            VirtualList::new("columns", 1_000, |ix, _, cx| {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(format!("{}", ix + 1))
+            })
+            .horizontal()
+            .item_sizes(|ix| 60.0 + (ix % 3) as f32 * 30.0)
+            .height(70.0),
+        )
+        .into_any_element()
+}
+
+fn tree_explorer(window: &mut Window, cx: &mut App) -> AnyElement {
+    let picked = keyed("explorer-picked", window, cx, Vec::<SharedString>::new);
+    let open = keyed("explorer-open", window, cx, || vec![SharedString::from("dir-0")]);
+    let (chosen, shown) = (picked.read(cx).clone(), open.read(cx).clone());
+    let (select, toggled) = (picked.clone(), open.clone());
+    let mut tree = Tree::new("explorer")
+        .multiple()
+        .height(240.0)
+        .open(shown)
+        .selected(chosen.clone())
+        .on_selection(move |ids, _, cx| {
+            let ids = ids.clone();
+            update(&select, cx, |p| *p = ids);
+        })
+        .on_toggle(move |(id, opened), _, cx| {
+            let (id, opened) = (id.clone(), *opened);
+            update(&toggled, cx, |o| {
+                o.retain(|other| *other != id);
+                if opened {
+                    o.push(id);
+                }
+            });
+        })
+        .context_menu(|id, _, _| vec![MenuItem::new(format!("Rename {id}")).icon("pencil")])
+        .render_row(|node, state, _, cx| {
+            let icon = match (state.branch, state.open) {
+                (true, true) => "folder-open",
+                (true, false) => "folder",
+                _ => "file",
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Icon::new(icon).size(14.0).color(cx.theme().accent))
+                .child(node.label().clone())
+        });
+    for d in 0..50 {
+        let mut dir = TreeNode::new(format!("dir-{d}"), format!("Folder {d}")).folder();
+        for f in 0..(d % 4) * 20 {
+            dir = dir.child(
+                TreeNode::new(format!("file-{d}-{f}"), format!("file-{f}.rs")).disabled(f == 2),
+            );
+        }
+        tree = tree.node(dir);
+    }
+    column()
+        .w(px(320.0))
+        .child(tree)
+        .child(label(format!("{} selected", chosen.len()), cx))
         .into_any_element()
 }

@@ -7,6 +7,7 @@ use std::{
 
 use gpui::{Animation, AnimationExt as _, ClipboardItem, Empty, PathBuilder, Render, prelude::*};
 
+use crate::components::controls::tabbable;
 use crate::components::button::{ButtonVariant, Size};
 use crate::overlay::{floating, probe, trigger_bounds};
 use crate::prelude::*;
@@ -465,7 +466,9 @@ impl RenderOnce for ToggleButton {
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .when(self.disabled, |d| d.opacity(0.45))
-            .when(!self.disabled, |d| d.cursor_pointer().active(|s| s.opacity(0.7)))
+            .when(!self.disabled, |d| {
+                tabbable(d, &t).cursor_pointer().active(|s| s.opacity(0.7))
+            })
             .when_some(self.icon, |d, name| {
                 d.child(Icon::new(name).size(text + 2.0).color(ink))
             })

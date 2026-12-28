@@ -525,6 +525,7 @@ pub struct RingProgress {
     label: Option<SharedString>,
     track: bool,
     motion: Option<Motion>,
+    indeterminate: bool,
 }
 
 impl RingProgress {
@@ -538,7 +539,14 @@ impl RingProgress {
             label: None,
             track: true,
             motion: None,
+            indeterminate: false,
         }
+    }
+
+    /// Work of unknown length: a piece of the ring goes round, and no percentage is shown.
+    pub fn indeterminate(mut self) -> Self {
+        self.indeterminate = true;
+        self
     }
 
     pub fn value(mut self, value: f32) -> Self {
@@ -584,6 +592,39 @@ impl RenderOnce for RingProgress {
         let color = t.tone(self.tone);
         let track = self.track.then_some(t.surface_raised);
         let (diameter, thickness, label) = (self.diameter, self.thickness, self.label);
+        if self.indeterminate {
+            let still = cx.reduce_motion();
+            return div()
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(diameter))
+                .child(
+                    div().absolute().top_0().left_0().size_full().with_animation(
+                        sub_id(&self.id, "turn"),
+                        motion::looping(1100),
+                        move |d, clock| {
+                            let from = if still { 0.0 } else { clock * TAU };
+                            d.child(canvas_of(move |b, window, _| {
+                                let c = b.center();
+                                let r = (diameter - thickness) / 2.0;
+                                let half = thickness / 2.0;
+                                if let Some(track) = track {
+                                    draw::sector(window, c, (r - half, r + half), (0.0, TAU), track);
+                                }
+                                let span = (from, from + TAU * 0.28);
+                                draw::round_arc(window, c, r, thickness, span, color);
+                            }))
+                        },
+                    ),
+                )
+                .when_some(label, |d, label| {
+                    d.child(div().text_size(px(11.0)).text_color(t.fg_muted).child(label))
+                })
+                .into_any_element();
+        }
         let ring: Grown = Rc::new(move |d, v| {
             d.relative()
                 .child(canvas_of(move |b, window, _| {
@@ -615,7 +656,7 @@ impl RenderOnce for RingProgress {
                 )
         });
         let base = div().flex_none().size(px(diameter));
-        grow(&self.id, self.motion, self.value, base, ring, window, cx)
+        grow(&self.id, self.motion, self.value, base, ring, window, cx).into_any_element()
     }
 }
 

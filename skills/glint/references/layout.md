@@ -143,6 +143,7 @@ One row of an [`Accordion`]. Add the body with `.child(..)`.
 
 ```rust
 pub fn new(title: impl Into<SharedString>) -> Self
+pub fn disabled(mut self, disabled: bool) -> Self
 pub fn description(mut self, text: impl Into<SharedString>) -> Self
 pub fn icon(mut self, icon: impl Into<SharedString>) -> Self
 ```
@@ -160,6 +161,8 @@ pub fn motion(mut self, motion: Motion) -> Self
 pub fn item(mut self, item: AccordionItem) -> Self
 pub fn multiple(mut self) -> Self
 pub fn default_open(mut self, ix: usize) -> Self
+pub fn open(mut self, open: impl IntoIterator<Item = usize>) -> Self
+pub fn on_toggle(mut self, f: impl Fn(&Vec<usize>, &mut Window, &mut App) + 'static) -> Self
 ```
 
 ### Spoiler
@@ -178,6 +181,7 @@ Vertical scrolling with a slim thumb that widens under the pointer.
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn horizontal(mut self) -> Self
 pub fn scrollbar(mut self, style: ScrollbarStyle) -> Self
 pub fn height(mut self, height: f32) -> Self
 pub fn shadows(mut self) -> Self
@@ -205,6 +209,28 @@ pub fn initial(mut self, ratio: f32) -> Self
 pub fn min(mut self, share: f32) -> Self
 pub fn height(mut self, height: f32) -> Self
 pub fn on_change(mut self, f: impl Fn(&f32, &mut Window, &mut App) + 'static) -> Self
+```
+
+### SplitPane
+
+One pane of [`SplitPanes`]: its content, starting share and how small or large it may get.
+
+```rust
+pub fn new(content: impl IntoElement) -> Self
+pub fn size(mut self, share: f32) -> Self
+pub fn range(mut self, min: f32, max: f32) -> Self
+```
+
+### SplitPanes
+
+Any number of panes with draggable bars between them. Double click a bar to reset.
+
+```rust
+pub fn new(id: impl Into<ElementId>) -> Self
+pub fn pane(mut self, pane: SplitPane) -> Self
+pub fn vertical(mut self) -> Self
+pub fn height(mut self, height: f32) -> Self
+pub fn on_change(mut self, f: impl Fn(&Vec<f32>, &mut Window, &mut App) + 'static) -> Self
 ```
 
 ### Resizable
@@ -459,6 +485,11 @@ fn scroll_view(window: &mut Window, cx: &mut App) -> AnyElement {
     let (lit, lits) = choice("lit", COLOURS, 1, window, cx);
     let (track, tracks) = toggle("track", "Track", true, window, cx);
     let (on_hover, visibility) = toggle("on-hover", "Show on hover only", false, window, cx);
+    let (own, owns) = toggle("own-track", "Own track radius", false, window, cx);
+    let (track_radius, track_radii) =
+        slider("track-radius", "Track radius", (0.0, 12.0), 2.0, window, cx);
+    let (box_radius, box_radii) =
+        slider("box-radius", "Box radius", (0.0, 24.0), 10.0, window, cx);
 
     let t = cx.theme().clone();
     let mut style = ScrollbarStyle::default()
@@ -466,6 +497,7 @@ fn scroll_view(window: &mut Window, cx: &mut App) -> AnyElement {
         .hover_width(hover)
         .radius(radius)
         .inset(inset)
+        .corner_radius(box_radius)
         .visibility(if on_hover {
             ScrollbarVisibility::Hover
         } else {
@@ -480,16 +512,26 @@ fn scroll_view(window: &mut Window, cx: &mut App) -> AnyElement {
     if track {
         style = style.track(t.surface_raised);
     }
+    if own {
+        style = style.track_radius(track_radius);
+    }
 
     column()
         .child(row().child(widths).child(hovers).child(radii).child(insets))
         .child(row().child(label("Thumb", cx)).child(thumbs))
         .child(row().child(label("Thumb hover", cx)).child(lits))
-        .child(row().child(tracks).child(visibility))
+        .child(row().child(tracks).child(visibility).child(owns))
+        // The track's own radius only shows once it is switched on.
+        .child(
+            row()
+                .child(box_radii)
+                .when(own, |d| d.child(track_radii)),
+        )
         .child(
             div()
                 .w(px(320.0))
-                .rounded(px(t.radius))
+                .overflow_hidden()
+                .rounded(px(box_radius))
                 .border_1()
                 .border_color(t.border)
                 .child(
@@ -659,5 +701,135 @@ fn device(_window: &mut Window, cx: &mut App) -> AnyElement {
                 .child(column().p_3().child(block("Page", 180.0, cx))),
         )
         .into_any_element()
+}
+```
+
+### Settings
+
+```rust
+fn settings(window: &mut Window, cx: &mut App) -> AnyElement {
+    let flags = keyed("flags", window, cx, || [true, false, true, false]);
+    let now = *flags.read(cx);
+    let switch = |ix: usize| {
+        let flags = flags.clone();
+        Switch::new(("flag", ix))
+            .checked(now[ix])
+            .on_change(move |on, _, cx| {
+                let on = *on;
+                update(&flags, cx, |f| f[ix] = on)
+            })
+    };
+    Settings::new("settings")
+        .page("Appearance", "palette", [
+            SettingRow::new("Dark mode", switch(0)).description("Easier on the eyes at night"),
+            SettingRow::new("Compact rows", switch(1)).description("Fit more on the screen"),
+        ])
+        .page("Notifications", "bell", [
+            SettingRow::new("Desktop alerts", switch(2)),
+            SettingRow::new("Sounds", switch(3)).description("Play a sound for new messages"),
+        ])
+        .into_any_element()
+}
+```
+
+### DockLayout
+
+```rust
+fn dock_layout(_: &mut Window, _: &mut App) -> AnyElement {
+    let lines = |items: &'static [&'static str]| {
+        move |_: &mut Window, _: &mut App| column().gap(px(4.0)).children(items.iter().map(|i| div().child(*i)))
+    };
+    DockLayout::new("dock")
+        .panel(DockSide::Left, "Files", lines(&["src", "  main.rs", "  lib.rs", "Cargo.toml"]))
+        .panel(DockSide::Center, "Editor", lines(&["fn main() {", "    run();", "}"]))
+        .panel(DockSide::Right, "Outline", lines(&["main", "run"]))
+        .panel(DockSide::Bottom, "Terminal", lines(&["$ cargo run", "Finished in 2.1s"]))
+        .panel(DockSide::Bottom, "Problems", lines(&["No problems"]))
+        .into_any_element()
+}
+```
+
+### ScrollArea, sideways
+
+```rust
+fn scroll_sideways(_: &mut Window, cx: &mut App) -> AnyElement {
+    let mut strip = ScrollArea::new("strip").horizontal().shadows();
+    for i in 1..=12 {
+        strip = strip.child(div().w(px(110.0)).p_1().child(block(format!("Tile {i}"), 70.0, cx)));
+    }
+    div().w(px(420.0)).child(strip).into_any_element()
+}
+```
+
+### SplitPanes
+
+```rust
+fn split_panes(_: &mut Window, _: &mut App) -> AnyElement {
+    SplitPanes::new("three")
+        .height(180.0)
+        .pane(SplitPane::new(div().p_3().child("Files")).size(0.22).range(0.15, 0.4))
+        .pane(SplitPane::new(div().p_3().child("Editor")).range(0.3, 1.0))
+        .pane(SplitPane::new(div().p_3().child("Preview")).size(0.28).range(0.1, 0.5))
+        .into_any_element()
+}
+```
+
+### Accordion, controlled
+
+```rust
+fn accordion_controlled(window: &mut Window, cx: &mut App) -> AnyElement {
+    let open = keyed("open", window, cx, || vec![0usize]);
+    let now = open.read(cx).clone();
+    div()
+        .w(px(380.0))
+        .child(
+            Accordion::new("controlled")
+                .multiple()
+                .open(now)
+                .on_toggle(move |next, _, cx| {
+                    let next = next.clone();
+                    update(&open, cx, |o| *o = next);
+                })
+                .item(AccordionItem::new("Shipping").child("Two to four days."))
+                .item(AccordionItem::new("Returns").child("Thirty days."))
+                .item(AccordionItem::new("Wholesale").disabled(true)),
+        )
+        .into_any_element()
+}
+```
+
+### DashboardGrid
+
+```rust
+fn dashboard(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = window
+        .use_keyed_state("dashboard-state", cx, |_, cx| {
+            cx.new(|cx| {
+                GridLayoutState::new(cx).cols(6).default_areas([
+                    GridArea::new("sales").col_span(3).row_span(2),
+                    GridArea::new("orders").col(3).col_span(3).row_span(1),
+                    GridArea::new("visits").col(3).row(1).col_span(3).row_span(1),
+                ])
+            })
+        })
+        .read(cx)
+        .clone();
+    let mut grid = dashboard_grid("tiles", &state, cx);
+    for (id, name) in [("sales", "Sales"), ("orders", "Orders"), ("visits", "Visits")] {
+        let t = cx.theme();
+        grid = grid.item(
+            GridItem::new(id).child(
+                div()
+                    .size_full()
+                    .p_3()
+                    .rounded(px(t.radius))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .child(name),
+            ),
+        );
+    }
+    div().w(px(560.0)).child(grid).into_any_element()
 }
 ```

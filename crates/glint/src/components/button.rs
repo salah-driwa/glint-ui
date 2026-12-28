@@ -2,8 +2,9 @@
 
 use std::rc::Rc;
 
-use gpui::{AnimationExt as _, ClickEvent, prelude::*};
+use gpui::{AnimationExt as _, BoxShadow, ClickEvent, FocusHandle, prelude::*};
 
+use crate::components::overlays::Tooltip;
 use crate::prelude::*;
 use crate::state::{keyed, sub_id, update};
 
@@ -36,6 +37,17 @@ impl Size {
     }
 }
 
+/// The ring around whatever the keyboard is on.
+pub(crate) fn focus_ring(t: &Theme) -> Vec<BoxShadow> {
+    vec![gpui_kit::base::box_shadow(
+        px(0.0),
+        px(0.0),
+        px(0.0),
+        px(2.0),
+        t.accent.opacity(0.75),
+    )]
+}
+
 type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// `Button::new("save").label("Save").icon("check").on_click(|_, window, cx| ..)`.
@@ -53,6 +65,9 @@ pub struct Button {
     loading: bool,
     disabled: bool,
     full_width: bool,
+    selected: bool,
+    tooltip: Option<SharedString>,
+    focus: Option<FocusHandle>,
     on_click: Option<Click>,
 }
 
@@ -70,6 +85,9 @@ impl Button {
             loading: false,
             disabled: false,
             full_width: false,
+            selected: false,
+            tooltip: None,
+            focus: None,
             on_click: None,
         }
     }
@@ -124,6 +142,24 @@ impl Button {
         self
     }
 
+    /// Drawn as switched on, for a button that toggles something.
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// A short label shown while the pointer rests on the button.
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
+        self
+    }
+
+    /// Use your own focus handle, to move the keyboard to this button from code.
+    pub fn track_focus(mut self, handle: &FocusHandle) -> Self {
+        self.focus = Some(handle.clone());
+        self
+    }
+
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(f));
         self
@@ -131,7 +167,12 @@ impl Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if let Some(text) = self.tooltip.take() {
+            return Tooltip::new(sub_id(&self.id, "tip"), text)
+                .child(self)
+                .into_any_element();
+        }
         let t = cx.theme().clone();
         let hovered = keyed(sub_id(&self.id, "hover"), window, cx, || false);
         let hover = *hovered.read(cx) && !self.disabled && !self.loading;
@@ -152,7 +193,14 @@ impl RenderOnce for Button {
             ButtonVariant::Ghost => (t.surface.opacity(0.0), t.surface_raised, tone),
             ButtonVariant::Soft => (tone.opacity(0.14), tone.opacity(0.24), tone),
         };
+        let rest = match (self.selected, self.variant) {
+            (false, _) => rest,
+            (true, ButtonVariant::Primary | ButtonVariant::Secondary) => over,
+            (true, _) => tone.opacity(0.18),
+        };
         let glow = self.variant == ButtonVariant::Primary;
+        let ring = focus_ring(&t);
+        let focus = self.focus;
         let shadow = t.glow(tone, 0.8);
         let busy = self.disabled || self.loading;
         let icon_size = text + 2.0;
@@ -177,6 +225,16 @@ impl RenderOnce for Button {
                 d.border_1().border_color(t.border_strong)
             })
             .when(self.disabled, |d| d.opacity(0.45))
+            // Enter and Space click the focused button.
+            .when(!busy, |d| {
+                match focus {
+                    Some(handle) => d.track_focus(&handle.tab_index(0).tab_stop(true)),
+                    None => d.tab_index(0),
+                }
+                .focus_visible(move |s| s.shadow(ring))
+            })
+            // A mouse press leaves the keyboard where it was.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .when(!busy, |d| {
                 d.cursor_pointer().active(|s| s.opacity(0.8).top(px(1.0)))
             })
@@ -216,5 +274,6 @@ impl RenderOnce for Button {
                 })
             },
         )
+        .into_any_element()
     }
 }

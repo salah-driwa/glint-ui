@@ -1,10 +1,10 @@
 //! Moving around an app: tabs, bars, menus and the markers that glide between choices.
 
-use std::{rc::Rc, time::Duration};
+use std::{collections::HashSet, rc::Rc, time::Duration};
 
-use gpui::{AnimationExt as _, Div, MouseMoveEvent, PathBuilder, ScrollHandle};
+use gpui::{AnimationExt as _, Div, KeyDownEvent, MouseMoveEvent, PathBuilder, ScrollHandle};
 
-use crate::components::button::{Button, ButtonVariant};
+use crate::components::button::{Button, ButtonVariant, focus_ring};
 use crate::components::overlays::{
     DropdownMenu, MenuAnchor, MenuItem, Placement, SideHandler, Tooltip, measure, menu, reveal,
 };
@@ -61,6 +61,8 @@ pub struct Tab {
     label: SharedString,
     icon: Option<SharedString>,
     badge: Option<SharedString>,
+    disabled: bool,
+    closable: bool,
 }
 
 impl Tab {
@@ -69,7 +71,21 @@ impl Tab {
             label: label.into(),
             icon: None,
             badge: None,
+            disabled: false,
+            closable: true,
         }
+    }
+
+    /// Greyed out; it cannot be chosen.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Whether this tab gets a close button when the row has `on_close`. On by default.
+    pub fn closable(mut self, closable: bool) -> Self {
+        self.closable = closable;
+        self
     }
 
     pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
@@ -97,6 +113,7 @@ pub enum TabsVariant {
 }
 
 /// A row of choices with a marker that slides to the chosen one. Draw the panel yourself.
+/// With the keyboard on a tab, the arrows, Home and End move along the row.
 #[derive(IntoElement)]
 pub struct Tabs {
     id: ElementId,
@@ -104,7 +121,11 @@ pub struct Tabs {
     selected: usize,
     variant: TabsVariant,
     plain: bool,
+    scrollable: bool,
+    prefix: Option<AnyElement>,
+    suffix: Option<AnyElement>,
     on_change: Option<ValueHandler<usize>>,
+    on_close: Option<ValueHandler<usize>>,
 }
 
 impl Tabs {
@@ -115,7 +136,11 @@ impl Tabs {
             selected: 0,
             variant: TabsVariant::Underline,
             plain: false,
+            scrollable: false,
+            prefix: None,
+            suffix: None,
             on_change: None,
+            on_close: None,
         }
     }
 
@@ -140,9 +165,46 @@ impl Tabs {
         self
     }
 
+    /// When the tabs do not fit, the row scrolls sideways and keeps the chosen one in view.
+    pub fn scrollable(mut self) -> Self {
+        self.scrollable = true;
+        self
+    }
+
+    /// Something before the tabs that stays put.
+    pub fn prefix(mut self, element: impl IntoElement) -> Self {
+        self.prefix = Some(element.into_any_element());
+        self
+    }
+
+    /// Something after the tabs that stays put, such as an "add tab" button.
+    pub fn suffix(mut self, element: impl IntoElement) -> Self {
+        self.suffix = Some(element.into_any_element());
+        self
+    }
+
     pub fn on_change(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Some(Rc::new(f));
         self
+    }
+
+    /// Puts a close button on each tab; you remove the tab.
+    pub fn on_close(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(f));
+        self
+    }
+}
+
+/// The tab to move to for `key`, skipping disabled ones.
+fn tab_step(key: &str, from: usize, enabled: &[bool]) -> Option<usize> {
+    let count = enabled.len();
+    let ok = |&i: &usize| enabled[i];
+    match key {
+        "left" => (1..count).map(|n| (from + count - n) % count).find(ok),
+        "right" => (1..count).map(|n| (from + n) % count).find(ok),
+        "home" => (0..count).find(ok),
+        "end" => (0..count).rev().find(ok),
+        _ => None,
     }
 }
 
@@ -154,6 +216,40 @@ impl RenderOnce for Tabs {
         let bounds: Vec<_> = (0..self.tabs.len())
             .map(|i| trigger_bounds(sub_id(&self.id, format!("tab-{i}")), window, cx))
             .collect();
+        let handles: Vec<FocusHandle> = (0..self.tabs.len())
+            .map(|i| {
+                window
+                    .use_keyed_state(sub_id(&self.id, format!("focus-{i}")), cx, |_, cx| {
+                        cx.focus_handle()
+                    })
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let enabled: Rc<Vec<bool>> = Rc::new(self.tabs.iter().map(|t| !t.disabled).collect());
+
+        // Scroll the chosen tab into view when it changes.
+        let scroll = keyed(sub_id(&self.id, "scroll"), window, cx, ScrollHandle::new)
+            .read(cx)
+            .clone();
+        let seen = keyed(sub_id(&self.id, "seen"), window, cx, || None::<usize>);
+        if self.scrollable && *seen.read(cx) != Some(self.selected) {
+            let item = bounds.get(self.selected).map(|b| b.read(cx).0);
+            let view = scroll.bounds();
+            match item {
+                Some(item) if item.size.width > px(0.0) && view.size.width > px(0.0) => {
+                    let mut offset = scroll.offset();
+                    if item.right() > view.right() {
+                        offset.x -= item.right() - view.right();
+                    } else if item.left() < view.left() {
+                        offset.x += view.left() - item.left();
+                    }
+                    scroll.set_offset(offset);
+                    seen.update(cx, |s, _| *s = Some(self.selected));
+                }
+                _ => window.request_animation_frame(),
+            }
+        }
 
         let marker = bounds.get(self.selected).and_then(|b| {
             let (item, track) = (b.read(cx).0, track.read(cx).0);
@@ -188,33 +284,92 @@ impl RenderOnce for Tabs {
             .children(marker);
         for (i, tab) in self.tabs.into_iter().enumerate() {
             let on = i == self.selected;
+            let off = tab.disabled;
             let ink = if on { t.fg } else { t.fg_muted };
             let change = self.on_change.clone();
+            let ring = focus_ring(&t);
+            let close = self.on_close.clone().filter(|_| tab.closable && !off);
+            let (keys_change, handles, enabled) = (change.clone(), handles.clone(), enabled.clone());
             row = row.child(
                 div()
                     .id(sub_id(&self.id, format!("item-{i}")))
                     .relative()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(6.0))
                     .h(px(if pill { 30.0 } else { 36.0 }))
                     .px(px(12.0))
-                    .cursor_pointer()
+                    .rounded(px(t.radius - 2.0))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink)
-                    .hover(|s| s.text_color(t.fg))
+                    .when(off, |d| d.opacity(0.4))
+                    .when(!off, |d| {
+                        // Only the chosen tab is a Tab stop; the arrows do the rest.
+                        d.cursor_pointer()
+                            .hover(|s| s.text_color(t.fg))
+                            .track_focus(&handles[i].clone().tab_index(0).tab_stop(on))
+                            .focus_visible(move |s| s.shadow(ring))
+                            .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                                let key = e.keystroke.key.as_str();
+                                if let Some(to) = tab_step(key, i, &enabled) {
+                                    handles[to].focus(window, cx);
+                                    if let Some(change) = &keys_change {
+                                        change(&to, window, cx);
+                                    }
+                                    cx.stop_propagation();
+                                }
+                            })
+                    })
                     .child(measure(&bounds[i]))
                     .when_some(tab.icon, |d, name| d.child(Icon::new(name).size(15.0).color(ink)))
                     .child(tab.label)
                     .when_some(tab.badge, |d, text| d.child(count_badge(&t, text)))
-                    .when_some(change, |d, change| {
+                    .when_some(close, |d, close| {
+                        d.child(
+                            div()
+                                .id(sub_id(&self.id, format!("close-{i}")))
+                                .size(px(16.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(t.border))
+                                .child(Icon::new("x").size(12.0).color(t.fg_muted))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    close(&i, window, cx);
+                                }),
+                        )
+                    })
+                    .when_some(change.filter(|_| !off), |d, change| {
                         d.on_click(move |_, window, cx| change(&i, window, cx))
                     }),
             );
         }
+        let strip = if self.scrollable {
+            div()
+                .id(sub_id(&self.id, "strip"))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_x_scroll()
+                .track_scroll(&scroll)
+                .child(row)
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        };
         // The outer box keeps the row from stretching across its parent.
-        div().flex().child(row)
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .when(self.scrollable, |d| d.w_full())
+            .children(self.prefix)
+            .child(strip)
+            .children(self.suffix)
     }
 }
 
@@ -360,6 +515,8 @@ pub struct Pagination {
     total: usize,
     siblings: usize,
     on_change: Option<ValueHandler<usize>>,
+    compact: bool,
+    disabled: bool,
 }
 
 impl Pagination {
@@ -370,7 +527,21 @@ impl Pagination {
             total: 1,
             siblings: 1,
             on_change: None,
+            compact: false,
+            disabled: false,
         }
+    }
+
+    /// Only the arrows and "page / total", for narrow places.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    /// Greyed out; nothing can be clicked.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     pub fn page(mut self, page: usize) -> Self {
@@ -406,6 +577,7 @@ impl RenderOnce for Pagination {
         let at = slots.iter().position(|s| *s == Some(page)).unwrap_or(0);
         let arrow = |name: &'static str, icon: &'static str, to: usize, off: bool| {
             let change = self.on_change.clone();
+            let off = off || self.disabled;
             Button::new(sub_id(&self.id, name))
                 .icon(icon)
                 .variant(ButtonVariant::Ghost)
@@ -435,9 +607,13 @@ impl RenderOnce for Pagination {
             numbers = numbers.child(match number {
                 None => cell.text_color(t.fg_subtle).child("…"),
                 Some(n) => {
-                    let change = self.on_change.clone();
+                    let change = self.on_change.clone().filter(|_| !self.disabled);
                     let on = n == page;
+                    let ring = focus_ring(&t);
                     cell.cursor_pointer()
+                        .when(!self.disabled, |d| {
+                            d.tab_index(0).focus_visible(move |s| s.shadow(ring))
+                        })
                         .text_color(if on { t.accent_fg } else { t.fg })
                         .when(!on, |d| d.hover(|s| s.bg(t.surface_raised)))
                         .child(n.to_string())
@@ -447,17 +623,27 @@ impl RenderOnce for Pagination {
                 }
             });
         }
+        let middle = if self.compact {
+            div()
+                .px(px(8.0))
+                .text_size(px(13.0))
+                .text_color(t.fg_muted)
+                .child(format!("{page} / {total}"))
+        } else {
+            numbers
+        };
         div()
             .flex()
             .items_center()
             .gap(px(GAP))
+            .when(self.disabled, |d| d.opacity(0.55))
             .child(arrow(
                 "previous",
                 "chevron-left",
                 page.saturating_sub(1).max(1),
                 page == 1,
             ))
-            .child(numbers)
+            .child(middle)
             .child(arrow(
                 "next",
                 "chevron-right",
@@ -484,11 +670,50 @@ impl PageClick for Button {
 // Steps
 // ---------------------------------------------------------------------------------------------
 
+/// One stage of [`Steps`], when it needs more than a title.
+#[derive(Clone)]
+pub struct Step {
+    title: SharedString,
+    description: Option<SharedString>,
+    icon: Option<SharedString>,
+    disabled: bool,
+}
+
+impl Step {
+    /// A stage with this title.
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Step {
+            title: title.into(),
+            description: None,
+            icon: None,
+            disabled: false,
+        }
+    }
+
+    /// A line under the title.
+    pub fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = Some(text.into());
+        self
+    }
+
+    /// Shown in the circle in place of the number.
+    pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    /// Greyed out; it cannot be clicked.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
 /// Progress through numbered stages; the line between them fills as you go.
 #[derive(IntoElement)]
 pub struct Steps {
     id: ElementId,
-    steps: Vec<(SharedString, Option<SharedString>)>,
+    steps: Vec<Step>,
     current: usize,
     vertical: bool,
     on_change: Option<ValueHandler<usize>>,
@@ -506,12 +731,18 @@ impl Steps {
     }
 
     pub fn step(mut self, title: impl Into<SharedString>) -> Self {
-        self.steps.push((title.into(), None));
+        self.steps.push(Step::new(title));
+        self
+    }
+
+    /// Add a stage with an icon or one that is disabled.
+    pub fn item(mut self, step: Step) -> Self {
+        self.steps.push(step);
         self
     }
 
     pub fn step_with(mut self, title: impl Into<SharedString>, description: impl Into<SharedString>) -> Self {
-        self.steps.push((title.into(), Some(description.into())));
+        self.steps.push(Step::new(title).description(description));
         self
     }
 
@@ -543,10 +774,17 @@ impl RenderOnce for Steps {
             .w_full()
             .when(vertical, |d| d.flex_col())
             .when(!vertical, |d| d.items_start());
-        for (i, (title, description)) in self.steps.into_iter().enumerate() {
+        for (i, step) in self.steps.into_iter().enumerate() {
+            let Step {
+                title,
+                description,
+                icon,
+                disabled,
+            } = step;
             let done = i < self.current;
             let on = i == self.current;
-            let change = self.on_change.clone();
+            let change = self.on_change.clone().filter(|_| !disabled);
+            let ring = focus_ring(&t);
             let dot = div()
                 .size(px(28.0))
                 .flex_none()
@@ -564,6 +802,9 @@ impl RenderOnce for Steps {
                 .map(|d| {
                     if done {
                         d.child(Icon::new("check").size(14.0).color(t.accent_fg))
+                    } else if let Some(name) = icon {
+                        let ink = if on { t.accent } else { t.fg_subtle };
+                        d.child(Icon::new(name).size(14.0).color(ink))
                     } else {
                         d.child((i + 1).to_string())
                     }
@@ -587,10 +828,14 @@ impl RenderOnce for Steps {
                 .flex_none()
                 .items_center()
                 .gap(px(8.0))
+                .rounded(px(14.0))
+                .when(disabled, |d| d.opacity(0.4))
                 .child(dot)
                 .child(text)
                 .when_some(change, |d, change| {
                     d.cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(move |s| s.shadow(ring))
                         .on_click(move |_, window, cx| change(&i, window, cx))
                 });
 
@@ -638,12 +883,19 @@ impl RenderOnce for Steps {
 // Sidebar
 // ---------------------------------------------------------------------------------------------
 
+type Draw = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+/// One row of a [`Sidebar`].
 #[derive(Clone)]
 pub struct NavItem {
     label: SharedString,
     icon: SharedString,
     badge: Option<SharedString>,
     section: Option<SharedString>,
+    children: Vec<NavItem>,
+    suffix: Option<Draw>,
+    disabled: bool,
+    closed: bool,
 }
 
 impl NavItem {
@@ -653,6 +905,10 @@ impl NavItem {
             icon: icon.into(),
             badge: None,
             section: None,
+            children: Vec::new(),
+            suffix: None,
+            disabled: false,
+            closed: false,
         }
     }
 
@@ -666,9 +922,98 @@ impl NavItem {
         self.section = Some(title.into());
         self
     }
+
+    /// Nest an item under this one. Clicking the parent folds and unfolds them.
+    pub fn child(mut self, item: NavItem) -> Self {
+        self.children.push(item);
+        self
+    }
+
+    /// Start with the nested items folded away.
+    pub fn closed(mut self) -> Self {
+        self.closed = true;
+        self
+    }
+
+    /// Something at the right end of the row, drawn each frame.
+    pub fn suffix(mut self, draw: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+        self.suffix = Some(Rc::new(draw));
+        self
+    }
+
+    /// Greyed out; it cannot be chosen.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
 }
 
-/// A side menu that narrows to icons. Give it a parent with a height.
+/// A row as it is shown: its place counting every item, and how deep it is nested.
+struct NavRow {
+    index: usize,
+    depth: usize,
+    open: bool,
+    parent: bool,
+    item: NavItem,
+}
+
+/// The rows to show. Every item keeps its number whether it is shown or not. Also gives the
+/// row to highlight: the chosen one, or the folded parent that holds it.
+fn nav_rows(
+    items: Vec<NavItem>,
+    toggled: &HashSet<usize>,
+    narrow: bool,
+    selected: usize,
+) -> (Vec<NavRow>, Option<usize>) {
+    fn walk(
+        items: Vec<NavItem>,
+        depth: usize,
+        shown: bool,
+        next: &mut usize,
+        rows: &mut Vec<NavRow>,
+        mark: &mut Option<usize>,
+        toggled: &HashSet<usize>,
+        narrow: bool,
+        selected: usize,
+    ) {
+        for mut item in items {
+            let index = *next;
+            *next += 1;
+            let children = std::mem::take(&mut item.children);
+            let open = item.closed == toggled.contains(&index);
+            let has_children = !children.is_empty();
+            if shown {
+                if index == selected {
+                    *mark = Some(rows.len());
+                }
+                rows.push(NavRow {
+                    index,
+                    depth,
+                    open: has_children && open,
+                    parent: has_children,
+                    item,
+                });
+            }
+            let inner = shown && open && !narrow;
+            let before = *next;
+            let holder = shown.then(|| rows.len() - 1);
+            walk(
+                children, depth + 1, inner, next, rows, mark, toggled, narrow, selected,
+            );
+            if !inner && holder.is_some() && (before..*next).contains(&selected) {
+                *mark = holder;
+            }
+        }
+    }
+    let (mut next, mut rows, mut mark) = (0, Vec::new(), None);
+    walk(
+        items, 0, true, &mut next, &mut rows, &mut mark, toggled, narrow, selected,
+    );
+    (rows, mark)
+}
+
+/// A side menu that narrows to icons. Give it a parent with a height. Items are numbered in
+/// the order they are added, nested ones right after their parent.
 #[derive(IntoElement)]
 pub struct Sidebar {
     id: ElementId,
@@ -676,6 +1021,8 @@ pub struct Sidebar {
     items: Vec<NavItem>,
     selected: usize,
     collapsed: bool,
+    header: Option<AnyElement>,
+    footer: Option<AnyElement>,
     on_select: Option<ValueHandler<usize>>,
     on_toggle: Option<ValueHandler<bool>>,
 }
@@ -688,6 +1035,8 @@ impl Sidebar {
             items: Vec::new(),
             selected: 0,
             collapsed: false,
+            header: None,
+            footer: None,
             on_select: None,
             on_toggle: None,
         }
@@ -713,6 +1062,19 @@ impl Sidebar {
         self
     }
 
+    /// Something above the items that does not scroll, such as a search box. Hidden while
+    /// collapsed.
+    pub fn header(mut self, element: impl IntoElement) -> Self {
+        self.header = Some(element.into_any_element());
+        self
+    }
+
+    /// Something pinned to the bottom, such as the signed in user. Hidden while collapsed.
+    pub fn footer(mut self, element: impl IntoElement) -> Self {
+        self.footer = Some(element.into_any_element());
+        self
+    }
+
     pub fn on_select(mut self, f: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(f));
         self
@@ -726,7 +1088,7 @@ impl Sidebar {
 }
 
 impl RenderOnce for Sidebar {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         const ROW: f32 = 36.0;
         const HEADING: f32 = 26.0;
         const GAP: f32 = 2.0;
@@ -743,13 +1105,36 @@ impl RenderOnce for Sidebar {
             )
         };
 
+        // The parents that were clicked, each the other way from how it started.
+        let toggled = keyed(
+            sub_id(&self.id, "toggled"),
+            window,
+            cx,
+            HashSet::<usize>::new,
+        );
+        let (rows, mark) = nav_rows(self.items, toggled.read(cx), collapsed, self.selected);
+        let handles: Vec<FocusHandle> = rows
+            .iter()
+            .map(|row| {
+                window
+                    .use_keyed_state(
+                        sub_id(&self.id, format!("focus-{}", row.index)),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let enabled: Rc<Vec<bool>> = Rc::new(rows.iter().map(|r| !r.item.disabled).collect());
+
         // Where the chosen row sits, so the highlight can glide there.
         let mut y = 0.0;
-        for (i, item) in self.items.iter().enumerate() {
-            if item.section.is_some() {
+        for (at, row) in rows.iter().enumerate() {
+            if row.item.section.is_some() {
                 y += HEADING + GAP;
             }
-            if i == self.selected {
+            if Some(at) == mark {
                 break;
             }
             y += ROW + GAP;
@@ -771,9 +1156,17 @@ impl RenderOnce for Sidebar {
             .relative()
             .flex()
             .flex_col()
+            .flex_none()
             .gap(px(GAP))
-            .when(self.selected < self.items.len(), |d| d.child(highlight));
-        for (i, item) in self.items.into_iter().enumerate() {
+            .when(mark.is_some(), |d| d.child(highlight));
+        for (at, row) in rows.into_iter().enumerate() {
+            let NavRow {
+                index: i,
+                depth,
+                open,
+                parent,
+                item,
+            } = row;
             if let Some(section) = item.section {
                 let heading = div()
                     .px(px(12.0))
@@ -791,33 +1184,82 @@ impl RenderOnce for Sidebar {
                         .child(fade(format!("section-{i}"), heading)),
                 );
             }
-            let on = i == self.selected;
+            let on = Some(at) == mark;
+            let off = item.disabled;
             let ink = if on { t.accent } else { t.fg_muted };
             let select = self.on_select.clone();
             let label = div().flex_1().whitespace_nowrap().child(item.label.clone());
+            let suffix = item
+                .suffix
+                .filter(|_| !collapsed)
+                .map(|draw| draw(window, cx));
+            let ring = focus_ring(&t);
+            let (handles, enabled, fold) = (handles.clone(), enabled.clone(), toggled.clone());
+            let click = toggled.clone();
             let row = div()
                 .id(sub_id(&self.id, format!("row-{i}")))
                 .relative()
                 .h(px(ROW))
                 .w_full()
                 .px(px(12.0))
+                .when(!collapsed, |d| d.pl(px(12.0 + 18.0 * depth as f32)))
                 .flex()
                 .items_center()
                 .gap(px(10.0))
                 .rounded(px(8.0))
-                .cursor_pointer()
                 .overflow_hidden()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if on { t.fg } else { t.fg_muted })
-                .when(!on, |d| d.hover(|s| s.bg(t.surface_raised)))
+                .when(off, |d| d.opacity(0.4))
+                .when(!off, |d| {
+                    d.cursor_pointer()
+                        .when(!on, |d| d.hover(|s| s.bg(t.surface_raised)))
+                        .track_focus(&handles[at].clone().tab_index(0).tab_stop(true))
+                        .focus_visible(move |s| s.shadow(ring))
+                        // Up and Down walk the rows, Right and Left unfold and fold.
+                        .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                            let key = e.keystroke.key.as_str();
+                            let to = match key {
+                                "up" => (0..at).rev().find(|&n| enabled[n]),
+                                "down" => (at + 1..enabled.len()).find(|&n| enabled[n]),
+                                _ => None,
+                            };
+                            if let Some(to) = to {
+                                handles[to].focus(window, cx);
+                            } else if parent && (key == "right" && !open || key == "left" && open) {
+                                update(&fold, cx, |f| {
+                                    if !f.remove(&i) {
+                                        f.insert(i);
+                                    }
+                                });
+                            } else {
+                                return;
+                            }
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            if parent && !collapsed {
+                                update(&click, cx, |f| {
+                                    if !f.remove(&i) {
+                                        f.insert(i);
+                                    }
+                                });
+                            }
+                            if let Some(select) = &select {
+                                select(&i, window, cx);
+                            }
+                        })
+                })
                 .child(Icon::new(item.icon).size(17.0).color(ink))
                 .child(fade(format!("label-{i}"), label))
                 .when_some(item.badge.filter(|_| !collapsed), |d, text| {
                     d.child(count_badge(&t, text))
                 })
-                .when_some(select, |d, select| {
-                    d.on_click(move |_, window, cx| select(&i, window, cx))
+                .children(suffix)
+                .when(parent && !collapsed, |d| {
+                    let name = if open { "chevron-down" } else { "chevron-right" };
+                    d.child(Icon::new(name).size(14.0).color(t.fg_subtle))
                 });
             list = list.child(if collapsed {
                 Tooltip::new(sub_id(&self.id, format!("tip-{i}")), item.label)
@@ -855,6 +1297,11 @@ impl RenderOnce for Sidebar {
                     .child(title);
                 d.child(fade("title".to_string(), title))
             });
+        let extra = |element: Option<AnyElement>| {
+            element
+                .filter(|_| !collapsed)
+                .map(|el| div().flex().flex_col().flex_none().child(el))
+        };
 
         div()
             .h_full()
@@ -869,7 +1316,18 @@ impl RenderOnce for Sidebar {
             .border_color(t.border)
             .text_color(t.fg)
             .child(header)
-            .child(list)
+            .children(extra(self.header))
+            .child(
+                div()
+                    .id(sub_id(&self.id, "items"))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .children(extra(self.footer))
             .with_spring(
                 sub_id(&self.id, "width"),
                 motion::spring(motion::SMOOTH, if collapsed { NARROW } else { WIDE }),
