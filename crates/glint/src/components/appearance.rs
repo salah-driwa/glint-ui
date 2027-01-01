@@ -246,18 +246,18 @@ impl RenderOnce for AppearancePanel {
                 .design
                 .and_then(|d| SideNavStyle::ALL.iter().position(|x| *x == d))
                 .map_or(0, |i| i + 1);
-            let mut design = SegmentedControl::new(sub_id(&id, "design"))
-                .selected(design_at)
-                .item_width(each(4).min(62.0))
-                .item("Classic");
-            for style in SideNavStyle::ALL {
-                design = design.item(style.name());
-            }
+            // Seven choices do not fit one row, so they wrap onto as many as they need.
+            let mut names = vec![SharedString::from("Classic")];
+            names.extend(SideNavStyle::ALL.iter().map(|s| SharedString::from(s.name())));
+            let chips = names.into_iter().enumerate().map(|(at, name)| {
+                crate::components::controls::Chip::new(sub_id(&id, format!("design-{at}")), name)
+                    .selected(at == design_at)
+                    .check(false)
+                    .on_change(move |_, _, cx| set_sidebar_design(at.checked_sub(1).map(|i| SideNavStyle::ALL[i]), cx))
+            });
             panel = panel
                 .child(section("Sidebar design", &t))
-                .child(div().w(px(self.width - 8.0)).overflow_hidden().child(design.on_change(|ix, _, cx| {
-                    set_sidebar_design(ix.checked_sub(1).map(|i| SideNavStyle::ALL[i]), cx)
-                })))
+                .child(div().flex().flex_wrap().gap_2().children(chips))
                 .child(section("Sidebar", &t))
                 .child(segments(
                     sub_id(&id, "sidebar"),

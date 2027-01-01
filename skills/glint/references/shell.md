@@ -16,6 +16,7 @@ A whole window: fills its parent with a title bar, a side menu and the children 
 
 ```rust
 pub fn new(name: impl Into<SharedString>, icon: impl Into<SharedString>) -> Self
+pub fn id(mut self, id: impl Into<SharedString>) -> Self
 pub fn header(mut self, header: Header) -> Self
 pub fn status(mut self, status: impl Into<SharedString>) -> Self
 pub fn search(mut self, search: impl IntoElement) -> Self

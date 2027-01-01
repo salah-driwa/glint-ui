@@ -344,6 +344,8 @@ impl RenderOnce for Card {
             .flex()
             .flex_col()
             .flex_grow(1.0)
+            .min_w_0()
+            .overflow_hidden()
             .gap_3()
             .p(px(if self.padding < 0.0 { t.space(16.0) } else { self.padding }))
             .when_some(self.width, |d, w| d.w(px(w)))

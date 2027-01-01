@@ -1008,6 +1008,7 @@ impl RenderOnce for SegmentedControl {
         const HEIGHT: f32 = 30.0;
         let t = cx.theme().clone();
         let width = self.item_width;
+        let count = self.items.len().max(1);
         let (outer, inner) = if self.pill {
             (HEIGHT / 2.0 + PAD, HEIGHT / 2.0)
         } else {
@@ -1016,27 +1017,39 @@ impl RenderOnce for SegmentedControl {
         let accent = t.accent;
         let shadow = t.shadow_sm();
         let selected = self.selected.min(self.items.len().saturating_sub(1));
-        let light = div().absolute().top_0().left_0().size_full().with_spring(
-            sub_id(&self.id, "light"),
-            motion::spring(GLIDE, selected as f32),
-            move |el, v| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(PAD))
-                        .left(px(PAD + v * width))
-                        .w(px(width))
-                        .h(px(HEIGHT))
-                        .rounded(px(inner))
-                        .bg(accent)
-                        .shadow(shadow),
-                )
-            },
-        );
+        // The segments share the width equally, so the highlight moves by fractions. When the
+        // control is given less room than `item_width` allows, every segment shrinks and its
+        // label ends in "…" rather than being cut.
+        let light = div()
+            .absolute()
+            .top(px(PAD))
+            .bottom(px(PAD))
+            .left(px(PAD))
+            .right(px(PAD))
+            .with_spring(
+                sub_id(&self.id, "light"),
+                motion::spring(GLIDE, selected as f32),
+                move |el, v| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .h_full()
+                            .left(gpui::relative(v / count as f32))
+                            .w(gpui::relative(1.0 / count as f32))
+                            .rounded(px(inner))
+                            .bg(accent)
+                            .shadow(shadow.clone()),
+                    )
+                },
+            );
         let mut row = div()
             .relative()
             .flex()
-            .flex_none()
+            .flex_shrink(1.0)
+            .min_w_0()
+            .max_w_full()
+            .w(px(width * count as f32 + 2.0 * PAD + 2.0))
             .p(px(PAD))
             .rounded(px(outer))
             .border_1()
@@ -1051,11 +1064,12 @@ impl RenderOnce for SegmentedControl {
                     .id(sub_id(&self.id, ix))
                     .relative()
                     .flex()
-                    .flex_none()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
                     .justify_center()
                     .gap(px(6.0))
-                    .w(px(width))
+                    .px(px(6.0))
                     .h(px(HEIGHT))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
@@ -1063,7 +1077,7 @@ impl RenderOnce for SegmentedControl {
                     .cursor_pointer()
                     .active(|s| s.opacity(0.7))
                     .when_some(icon, |d, name| d.child(Icon::new(name).size(14.0).color(ink)))
-                    .child(label)
+                    .child(div().min_w_0().truncate().child(label))
                     .when_some(change, |d, f| d.on_click(move |_, window, cx| f(&ix, window, cx))),
             );
         }

@@ -29,6 +29,9 @@ pub fn demos() -> Vec<Demo> {
         demo("PillNav", "A rounded top bar with a gliding dark pill", pill_nav),
         demo("SidebarModes", "Expanded, rail, floating or hidden; either side", sidebar_modes),
         demo("SideNav", "Six sidebar designs, with their own hover and marker", side_nav),
+        demo("ShellFit", "A Shell with a Dock and long text, at a narrow and a wide window", shell_fit),
+        demo("ShellModes", "A Shell with every classic sidebar mode, on each side", |w, c| shell_modes(w, c, false)),
+        demo("ShellDesigns", "A Shell with every side menu design, beside the appearance panel", |w, c| shell_modes(w, c, true)),
         demo("SideNavs", "Every design side by side, open and narrow, with groups and avatars", side_navs),
         demo("ShellFeatures", "Preview control, page transitions, plug-in menus", shell_features),
         demo("CardHover", "Lift, glow or border under the pointer", card_hover),
@@ -621,4 +624,90 @@ fn side_navs(_: &mut Window, cx: &mut App) -> AnyElement {
 
 fn label_text(text: &'static str, t: &Theme) -> Div {
     div().text_size(px(11.0)).text_color(t.fg_subtle).child(text)
+}
+
+fn shell_fit(_: &mut Window, _: &mut App) -> AnyElement {
+    let one = |id: &'static str, width: f32| {
+        let stats = row()
+            .items_stretch()
+            .child(
+                Stat::new(format!("{id}-a"), "Revenue that has a very long name")
+                    .value("$47,079")
+                    .delta(6.0)
+                    .chart(Sparkline::new(format!("{id}-sa"), vec![3.0, 5.0, 4.0, 7.0, 6.0, 9.0]).size(90.0, 36.0).end_dot(true)),
+            )
+            .child(
+                Stat::new(format!("{id}-b"), "Conversion")
+                    .value("5.0%")
+                    .delta(2.7)
+                    .caption("78% of the yearly goal, which is far too long to fit"),
+            );
+        div().w(px(width)).h(px(330.0)).rounded(px(12.0)).overflow_hidden().child(
+            Shell::new("Deck", "layout-dashboard")
+                .status("Sample data, made up for the demo")
+                .design(SideNavStyle::Dock)
+                .item("layout-dashboard", "Analytics")
+                .item("shopping-cart", "Orders")
+                .item("cpu", "System")
+                .id(id)
+                .preview()
+                .settings()
+                .child(page(id, [stats.into_any_element()])),
+        )
+    };
+    column().child(one("fit-narrow", 560.0)).child(one("fit-wide", 1080.0)).into_any_element()
+}
+
+fn shell_modes(_: &mut Window, _: &mut App, designs: bool) -> AnyElement {
+    use glint::components::navigation::{Side, SidebarMode};
+    let shell = |id: &'static str, label: &'static str, build: &dyn Fn(Shell) -> Shell| {
+        let base = Shell::new("Deck", "layout-dashboard")
+            .id(id)
+            .status("Sample data")
+            .item("layout-dashboard", "Analytics")
+            .item("shopping-cart", "Orders")
+            .item("cpu", "System")
+            .item("settings", "A settings page with a long name");
+        column()
+            .child(div().text_size(px(11.0)).child(label))
+            .child(
+                div().w(px(360.0)).h(px(230.0)).rounded(px(10.0)).overflow_hidden().child(
+                    build(base).child(page(id, [div().child("Content").into_any_element()])),
+                ),
+            )
+    };
+    let mut cells = Vec::new();
+    for (side, name) in [(Side::Left, "left"), (Side::Right, "right")].into_iter().filter(|_| !designs) {
+        for (mode, m) in [
+            (SidebarMode::Expanded, "expanded"),
+            (SidebarMode::Rail, "rail"),
+            (SidebarMode::Floating, "floating"),
+        ] {
+            let id: &'static str = Box::leak(format!("sm-{name}-{m}").into_boxed_str());
+            let label: &'static str = Box::leak(format!("Classic, {m}, {name}").into_boxed_str());
+            cells.push(shell(id, label, &move |s| s.sidebar_mode(mode).sidebar_side(side)));
+        }
+    }
+    for (style, n) in [
+        (SideNavStyle::Expanded, "expanded"),
+        (SideNavStyle::Rail, "rail"),
+        (SideNavStyle::Dock, "dock"),
+        (SideNavStyle::Split, "split"),
+        (SideNavStyle::Inset, "inset"),
+    ]
+    .into_iter()
+    .filter(|_| designs)
+    {
+        let id: &'static str = Box::leak(format!("sd-{n}").into_boxed_str());
+        let label: &'static str = Box::leak(format!("Design: {n}").into_boxed_str());
+        cells.push(shell(id, label, &move |s| s.design(style)));
+    }
+    let panel = glint::components::appearance::AppearancePanel::new("sm-panel");
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_4()
+        .children(cells)
+        .children(designs.then(|| div().w(px(330.0)).child(panel)))
+        .into_any_element()
 }

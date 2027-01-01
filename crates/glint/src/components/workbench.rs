@@ -1764,8 +1764,10 @@ impl RenderOnce for TitleBar {
             .items_center()
             .gap(px(8.0))
             .when_some(self.icon, |d, icon| d.child(Icon::new(icon).size(15.0).color(t.accent)))
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.fg).child(self.title))
-            .when_some(self.subtitle, |d, text| d.child(div().text_color(t.fg_subtle).child(text)));
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.fg).whitespace_nowrap().child(self.title))
+            .when_some(self.subtitle, |d, text| {
+                d.child(div().text_color(t.fg_subtle).whitespace_nowrap().child(text))
+            });
         gpui_kit::component::TitleBar::new()
             .window_controls(self.window_controls)
             .child(
@@ -1779,7 +1781,7 @@ impl RenderOnce for TitleBar {
                     .pr(px(8.0))
                     .text_size(px(12.0))
                     .child(motion::enter(sub_id(&self.id, "name"), (-8.0, 0.0), motion::BASE, name))
-                    .child(div().flex().justify_center().flex_1().min_w_0().children(self.center))
+                    .child(div().flex().justify_center().flex_1().min_w_0().overflow_hidden().children(self.center))
                     // A press on a control must not start dragging the window.
                     .child(
                         div()

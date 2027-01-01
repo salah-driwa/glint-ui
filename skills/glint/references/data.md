@@ -194,6 +194,7 @@ pub fn width(mut self, width: f32) -> Self
 pub fn fill(mut self) -> Self
 pub fn chart(mut self, chart: impl IntoElement) -> Self
 pub fn caption(mut self, caption: impl Into<SharedString>) -> Self
+pub fn caption_wrap(mut self) -> Self
 pub fn footer(mut self, footer: impl IntoElement) -> Self
 pub fn tone(mut self, tone: Tone) -> Self
 pub fn variant(mut self, variant: CardVariant) -> Self

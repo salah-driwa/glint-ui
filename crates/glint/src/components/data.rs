@@ -2081,6 +2081,7 @@ pub struct Stat {
     width: Option<f32>,
     chart: Option<AnyElement>,
     caption: Option<SharedString>,
+    wrap_caption: bool,
     footer: Option<AnyElement>,
     tone: Tone,
     variant: CardVariant,
@@ -2102,6 +2103,7 @@ impl Stat {
             width: Some(190.0),
             chart: None,
             caption: None,
+            wrap_caption: false,
             footer: None,
             tone: Tone::Accent,
             variant: CardVariant::Outlined,
@@ -2153,6 +2155,12 @@ impl Stat {
     /// Quiet text after the change, such as "vs last month".
     pub fn caption(mut self, caption: impl Into<SharedString>) -> Self {
         self.caption = Some(caption.into());
+        self
+    }
+
+    /// Let a long caption wrap onto more lines; by default it is cut with an ellipsis.
+    pub fn caption_wrap(mut self) -> Self {
+        self.wrap_caption = true;
         self
     }
 
@@ -2259,7 +2267,7 @@ impl RenderOnce for Stat {
                 .text_size(px(12.0))
                 .text_color(quiet)
                 .child(view.probe())
-                .child(self.label)
+                .child(div().min_w_0().truncate().child(self.label))
                 .when_some(self.icon, |d, name| {
                     d.child(pop_icon(&view, how, "icon", name, 15.0, t.tone(self.tone)))
                 }),
@@ -2270,8 +2278,10 @@ impl RenderOnce for Stat {
                 .items_end()
                 .justify_between()
                 .gap_3()
-                .child(figure)
-                .children(self.chart),
+                .min_w_0()
+                .child(div().min_w_0().flex_shrink(1.0).whitespace_nowrap().child(figure))
+                // A chart or gauge shrinks and is clipped before it can spill out of the card.
+                .children(self.chart.map(|c| div().min_w_0().flex_shrink(1.0).overflow_hidden().child(c))),
         )
         .when(self.delta.is_some() || self.caption.is_some(), |d| {
             d.child(
@@ -2279,6 +2289,8 @@ impl RenderOnce for Stat {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .min_w_0()
+                    .h(px(18.0))
                     .text_size(px(12.0))
                     .children(self.delta.map(|delta| {
                         let up = delta >= 0.0;
@@ -2295,7 +2307,11 @@ impl RenderOnce for Stat {
                             )
                             .child(format!("{delta:+.1}%"))
                     }))
-                    .children(self.caption.map(|c| div().text_color(quiet).child(c))),
+                    .children(self.caption.map(|c| {
+                        let c = div().min_w_0().text_color(quiet).child(c);
+                        // Truncated with an ellipsis, unless `caption_wrap` was set.
+                        if self.wrap_caption { c } else { c.truncate() }
+                    })),
             )
         })
         .children(self.footer)

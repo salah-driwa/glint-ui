@@ -3149,15 +3149,15 @@ impl RenderOnce for Sparkline {
                     .map(|(i, v)| {
                         pt(
                             b,
-                            3.0 + (w - 6.0) * i as f32 / (n - 1) as f32,
-                            3.0 + (h - 6.0) * (1.0 - (v - lo) / (hi - lo)),
+                            5.0 + (w - 10.0) * i as f32 / (n - 1) as f32,
+                            5.0 + (h - 10.0) * (1.0 - (v - lo) / (hi - lo)),
                         )
                     })
                     .collect();
                 let drawn = beat.grow(0).clamp(0.0, 1.0);
                 let color = color.opacity(beat.alpha(0));
                 let mut mask = b.dilate(px(4.0));
-                mask.size.width = px(3.0 + (w - 6.0) * drawn + 4.0 + if drawn >= 1.0 { 4.0 } else { 0.0 });
+                mask.size.width = px(5.0 + (w - 10.0) * drawn + 4.0 + if drawn >= 1.0 { 4.0 } else { 0.0 });
                 window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                     if area {
                         let base = b.origin.y + b.size.height;
@@ -3197,8 +3197,8 @@ impl RenderOnce for Sparkline {
 
         let tip = shown_value.filter(|_| self.tooltip);
         let plot_box = plot(&self.id, &store, &hover, move |x, _, w, _| {
-            (n > 1 && w > 6.0)
-                .then(|| (((x - 3.0) / (w - 6.0) * (n - 1) as f32).round().max(0.0) as usize).min(n - 1))
+            (n > 1 && w > 10.0)
+                .then(|| (((x - 5.0) / (w - 10.0) * (n - 1) as f32).round().max(0.0) as usize).min(n - 1))
         })
         .size_full()
         .child(drawing);

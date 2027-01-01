@@ -1,5 +1,6 @@
 //! An app's frame: title bar, side menu, theme switch and the screen.
 
+use crate::state::sub_id;
 use std::rc::Rc;
 
 use crate::components::actions::IconButton;
@@ -133,6 +134,7 @@ pub struct Shell {
     preview: bool,
     transition: (PageTransition, u64),
     header: Header,
+    key: SharedString,
     content: Vec<AnyElement>,
 }
 
@@ -157,8 +159,15 @@ impl Shell {
             preview: false,
             transition: (PageTransition::None, 280),
             header: Header::default(),
+            key: "shell".into(),
             content: Vec::new(),
         }
+    }
+
+    /// Tells two shells in one window apart. Only needed when there is more than one.
+    pub fn id(mut self, id: impl Into<SharedString>) -> Self {
+        self.key = id.into();
+        self
     }
 
     /// Height, padding, gap and search width of the bar under the title bar.
@@ -266,37 +275,38 @@ impl ParentElement for Shell {
 impl RenderOnce for Shell {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
+        let uid: ElementId = ElementId::from(self.key.clone());
         let look = arrangement(cx);
         let (mode, side) = (self.mode.unwrap_or(look.sidebar), self.side.unwrap_or(look.side));
         let dark = t.is_dark();
-        let switch = IconButton::new("theme", if dark { "sun" } else { "moon" })
+        let switch = IconButton::new(sub_id(&uid, "theme"), if dark { "sun" } else { "moon" })
             .on_click(move |_, cx| set_mode(if dark { Mode::Light } else { Mode::Dark }, cx));
         let brand = self.name.clone();
-        let bar = TitleBar::new("title-bar").icon(self.icon).title(self.name);
+        let bar = TitleBar::new(sub_id(&uid, "title-bar")).icon(self.icon).title(self.name);
         let mut tools = vec![switch.into_any_element()];
         if self.preview {
             tools.insert(0, crate::components::loading::preview_control(cx).into_any_element());
         }
         if self.settings {
-            tools.push(appearance_button("appearance").into_any_element());
+            tools.push(appearance_button(sub_id(&uid, "appearance")).into_any_element());
         }
         let (status, search) = (self.status.clone(), self.search);
 
         let design = self.design.or(look.design);
-        let drawer_open = crate::state::keyed("shell-drawer", window, cx, || false);
+        let drawer_open = crate::state::keyed(sub_id(&uid, "drawer"), window, cx, || false);
         let is_drawer = design == Some(SideNavStyle::Drawer) && self.custom.is_none();
         let opened = *drawer_open.read(cx);
         if is_drawer {
             let state = drawer_open.clone();
             tools.push(
-                IconButton::new("shell-menu", "menu")
+                IconButton::new(sub_id(&uid, "menu-button"), "menu")
                     .on_click(move |_, cx| crate::state::update(&state, cx, |o| *o = !*o))
                     .into_any_element(),
             );
         }
         let mut menu_design = None;
         if let (Some(style), None) = (design, &self.custom) {
-            let mut nav = SideNav::new("nav", style)
+            let mut nav = SideNav::new(sub_id(&uid, "nav"), style)
                 .selected(self.selected)
                 .hover(self.hover)
                 .indicator(self.indicator)
@@ -318,7 +328,7 @@ impl RenderOnce for Shell {
             nav = nav.on_dismiss(move |_, cx| crate::state::update(&close, cx, |o| *o = false));
             menu_design = Some(nav.into_any_element());
         }
-        let mut menu = Sidebar::new("menu").selected(self.selected).mode(mode).side(side);
+        let mut menu = Sidebar::new(sub_id(&uid, "menu")).selected(self.selected).mode(mode).side(side);
         for (icon, label) in self.items {
             menu = menu.item(NavItem::new(icon, label));
         }
@@ -350,10 +360,11 @@ impl RenderOnce for Shell {
                         .flex()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .items_center()
                         .gap(px(t.space(h.gap)))
-                        .children(search.map(|s| div().w_full().max_w(px(h.search_width)).child(s)))
-                        .children(status.map(|s| div().text_size(px(12.0)).text_color(t.fg_subtle).child(s))),
+                        .children(search.map(|s| div().w_full().min_w(px(120.0)).max_w(px(h.search_width)).child(s)))
+                        .children(status.map(|s| div().min_w_0().truncate().text_size(px(12.0)).text_color(t.fg_subtle).child(s))),
                 )
                 .child(div().flex().flex_none().items_center().gap(px(t.space(h.gap / 2.0))).children(tools))
         });
@@ -383,7 +394,7 @@ impl RenderOnce for Shell {
                             .h_full()
                             .children(header)
                             .child(div().flex_1().min_h_0().child(transition(
-                                "page",
+                                sub_id(&uid, "page"),
                                 self.selected,
                                 self.transition.0,
                                 self.transition.1,
