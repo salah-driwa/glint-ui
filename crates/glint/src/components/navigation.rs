@@ -1305,7 +1305,7 @@ impl RenderOnce for Sidebar {
             let off = item.disabled;
             let ink = if on { t.accent } else { t.fg_muted };
             let select = self.on_select.clone();
-            let label = div().flex_1().whitespace_nowrap().child(item.label.clone());
+            let label = div().flex_1().min_w_0().truncate().child(item.label.clone());
             let suffix = item
                 .suffix
                 .filter(|_| !collapsed)
@@ -1318,7 +1318,8 @@ impl RenderOnce for Sidebar {
                 .relative()
                 .h(px(ROW))
                 .w_full()
-                .px(px(12.0))
+                // The floating pill is narrower than the rail, so its icons need less to sit centred.
+                .px(px(if floating { (NARROW - 8.0 - 18.0 - 17.0) / 2.0 } else { 12.0 }))
                 .when(!collapsed, |d| d.pl(px(12.0 + 18.0 * depth as f32)))
                 .flex()
                 .items_center()
@@ -1381,7 +1382,8 @@ impl RenderOnce for Sidebar {
             list = list.child(if collapsed {
                 Tooltip::new(sub_id(&self.id, format!("tip-{i}")), item.label)
                     .placement(Placement::Right)
-                    .child(div().w(px(NARROW - 16.0)).child(row))
+                    // The floating pill: its width less 8px padding and 1px border on each side.
+                    .child(div().w(px(if floating { NARROW - 8.0 - 18.0 } else { NARROW - 16.0 })).child(row))
                     .into_any_element()
             } else {
                 row.into_any_element()
