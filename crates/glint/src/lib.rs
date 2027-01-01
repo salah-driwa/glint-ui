@@ -1,6 +1,8 @@
 //! Glint: animated components for GPUI.
 
 pub mod components;
+#[cfg(all(feature = "desktop", not(target_family = "wasm")))]
+pub mod desktop;
 pub mod fx;
 pub mod icon;
 pub mod input;

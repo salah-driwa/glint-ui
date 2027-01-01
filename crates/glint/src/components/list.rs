@@ -26,6 +26,7 @@ pub struct ListRow {
     icon: Option<SharedString>,
     keywords: Option<SharedString>,
     disabled: bool,
+    height: Option<f32>,
 }
 
 impl ListRow {
@@ -38,6 +39,7 @@ impl ListRow {
             icon: None,
             keywords: None,
             disabled: false,
+            height: None,
         }
     }
 
@@ -56,6 +58,13 @@ impl ListRow {
     /// Words the search also finds this row by.
     pub fn keywords(mut self, words: impl Into<SharedString>) -> Self {
         self.keywords = Some(words.into());
+        self
+    }
+
+    /// A height of its own for this row, for rows of different sizes such as a two line entry
+    /// beside a one line one. Without it the list's `row_height` applies.
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = Some(height);
         self
     }
 
@@ -172,6 +181,20 @@ impl Shown {
         }
         let ix = self.passed[section].as_ref().map_or(at, |p| p[at]);
         Line::Row(s.source.get(ix))
+    }
+
+    /// A row's own height, looked up without making rows of a lazy source.
+    fn height_at(&self, line: usize) -> Option<f32> {
+        let (section, mut at) = self.place(line);
+        let s = &self.sections[section];
+        if s.title.is_some() {
+            at = at.checked_sub(1)?;
+        }
+        let ix = self.passed[section].as_ref().map_or(at, |p| p[at]);
+        match &s.source {
+            Source::Held(rows) => rows.get(ix)?.height,
+            Source::Made(..) => None,
+        }
     }
 
     fn is_header(&self, line: usize) -> bool {
@@ -501,7 +524,7 @@ impl RenderOnce for List {
                     let h = if lines.shown.is_header(l) {
                         lines.header_height
                     } else {
-                        lines.row_height
+                        lines.shown.height_at(l).unwrap_or(lines.row_height)
                     };
                     size(px(0.0), px(h))
                 })
@@ -552,7 +575,7 @@ impl RenderOnce for List {
                         div()
                             .id(ElementId::Name(format!("{}-row-{}", drawn.id, row.key).into()))
                             .w_full()
-                            .h(px(drawn.row_height))
+                            .h(px(row.height.unwrap_or(drawn.row_height)))
                             .px_1()
                             .child(
                                 div()

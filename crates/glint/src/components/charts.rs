@@ -576,6 +576,39 @@ macro_rules! axis_setters {
                 self
             }
 
+            /// A dashed line at the mean of every value, named `label`: `.average_line("avg")`.
+            pub fn average_line(mut self, label: impl Into<SharedString>) -> Self {
+                self.average = Some(label.into());
+                self
+            }
+
+            /// Play the entrance again whenever `key` changes, for example when a tab switches
+            /// the data: `.replay_on(tab.to_string())`.
+            pub fn replay_on(mut self, key: impl Into<SharedString>) -> Self {
+                self.replay = Some(key.into());
+                self
+            }
+
+            /// Short for `.motion(Motion::new(Entrance::Fade))`: the parts fade in one after another.
+            pub fn fade_in(mut self) -> Self {
+                self.motion = Some(self.motion.unwrap_or_default().entrance(Entrance::Fade));
+                self
+            }
+
+            /// Add the average line now that the data is known.
+            fn put_average(&mut self) {
+                let Some(label) = self.average.take() else { return };
+                let all: Vec<f32> = self.series.iter().flat_map(|s| s.values.iter().copied()).collect();
+                if all.is_empty() {
+                    return;
+                }
+                let mean = all.iter().sum::<f32>() / all.len() as f32;
+                self.references.push(Reference {
+                    value: mean,
+                    label: format!("{label} {}", say(&self.format, mean)).into(),
+                });
+            }
+
             /// Draw the tooltip of the column at this position yourself.
             pub fn tooltip_content<E: IntoElement>(
                 mut self,
@@ -951,6 +984,8 @@ pub struct LineChart {
     dashed: bool,
     references: Vec<Reference>,
     tip: Option<TipDraw>,
+    average: Option<SharedString>,
+    replay: Option<SharedString>,
 }
 
 axis_setters!(LineChart);
@@ -999,6 +1034,8 @@ impl LineChart {
             dashed: false,
             references: Vec::new(),
             tip: None,
+            average: None,
+            replay: None,
         }
     }
 
@@ -1100,7 +1137,8 @@ impl RenderOnce for LineChart {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let how = self.motion.unwrap_or_else(|| defaults(cx));
-        let view = on_view(&self.id, window, cx);
+        self.put_average();
+        let view = on_view(&self.id, window, cx).replayed(&self.replay);
         let hover: Entity<(Option<usize>, Option<usize>)> = hover_state(&self.id, window, cx);
         let focus = focus_state(&self.id, window, cx);
         let store = trigger_bounds(sub_id(&self.id, "bounds"), window, cx);
@@ -1347,11 +1385,44 @@ pub struct BarChart {
     dashed: bool,
     references: Vec<Reference>,
     tip: Option<TipDraw>,
+    average: Option<SharedString>,
+    replay: Option<SharedString>,
+    fill: BarFill,
 }
 
 axis_setters!(BarChart);
 
 type ColorBy = Rc<dyn Fn(usize, usize, f32) -> Option<Hsla>>;
+
+/// How the bars of a [`BarChart`] are filled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BarFill {
+    #[default]
+    Solid,
+    /// The colour fades towards the foot of the bar.
+    Gradient,
+    /// Diagonal hatching.
+    Hatched,
+    /// Hatched, except the column under the pointer, which fills with a gradient.
+    HatchedFocus,
+}
+
+fn bar_paint(color: Hsla, fill: BarFill, active: bool) -> Background {
+    let gradient = || {
+        linear_gradient(
+            180.0,
+            linear_color_stop(color, 0.0),
+            linear_color_stop(color.opacity(color.a * 0.35), 1.0),
+        )
+    };
+    match fill {
+        BarFill::Solid => color.into(),
+        BarFill::Gradient => gradient(),
+        BarFill::Hatched => gpui::pattern_slash(color.opacity(color.a * 0.55), 1.4, 5.0),
+        BarFill::HatchedFocus if active => gradient(),
+        BarFill::HatchedFocus => gpui::pattern_slash(color.opacity(color.a * 0.55), 1.4, 5.0),
+    }
+}
 
 /// A [`BarChart`] with its series piled up.
 pub struct StackedBar;
@@ -1378,6 +1449,8 @@ setters!(BarChart {
     tooltip: bool,
     /// Write each value above its bar.
     values: bool,
+    /// Solid, gradient or hatched bars.
+    fill: BarFill,
 });
 
 impl BarChart {
@@ -1407,6 +1480,9 @@ impl BarChart {
             dashed: false,
             references: Vec::new(),
             tip: None,
+            average: None,
+            replay: None,
+            fill: BarFill::Solid,
         }
     }
 
@@ -1444,7 +1520,8 @@ impl RenderOnce for BarChart {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
         let how = self.motion.unwrap_or_else(|| defaults(cx));
-        let view = on_view(&self.id, window, cx);
+        self.put_average();
+        let view = on_view(&self.id, window, cx).replayed(&self.replay);
         let hover: Entity<Option<usize>> = hover_state(&self.id, window, cx);
         let focus = focus_state(&self.id, window, cx);
         let store = trigger_bounds(sub_id(&self.id, "bounds"), window, cx);
@@ -1497,6 +1574,7 @@ impl RenderOnce for BarChart {
         let (format, ticks, dashed) = (self.format, self.ticks, self.dashed);
         let (lines, muted) = (self.references, t.fg_muted);
         let (color_by, sideways) = (self.color_by, self.horizontal);
+        let fill_style = self.fill;
 
         let drawing = {
             let (data, colors) = (data.clone(), colors.clone());
@@ -1603,7 +1681,7 @@ impl RenderOnce for BarChart {
                                 window,
                                 Bounds { origin, size: extent },
                                 radius.min(bar / 2.0).min(length / 2.0).max(0.0),
-                                color,
+                                bar_paint(color, fill_style, hovered == Some(i)),
                             );
                             if show_values && !stacked {
                                 label_at(
@@ -2819,6 +2897,154 @@ impl RenderOnce for Gauge {
                                     .child(div().text_size(px(11.0)).text_color(muted).child(label.clone())),
                             )
                         })
+                },
+            ),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tick gauge
+// ---------------------------------------------------------------------------
+
+/// A dial made of tick marks: the ticks up to the value light up and a knob rides the end.
+/// For a score out of 100 in a stat tile.
+#[derive(IntoElement)]
+pub struct TickGauge {
+    id: ElementId,
+    value: f32,
+    motion: Option<Motion>,
+    colors: Vec<Hsla>,
+    min: f32,
+    max: f32,
+    diameter: f32,
+    ticks: usize,
+    inverted: bool,
+    label: SharedString,
+    knob: bool,
+}
+
+setters!(TickGauge {
+    value: f32,
+    diameter: f32,
+    /// How many marks make the dial (60 by default).
+    ticks: usize,
+    /// Draw for a dark card: light marks on dark.
+    inverted: bool,
+    /// The round handle at the end of the lit marks.
+    knob: bool,
+});
+
+impl TickGauge {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        TickGauge {
+            id: id.into(),
+            value: 0.0,
+            motion: None,
+            colors: Vec::new(),
+            min: 0.0,
+            max: 100.0,
+            diameter: 200.0,
+            ticks: 60,
+            inverted: false,
+            label: SharedString::default(),
+            knob: true,
+        }
+    }
+
+    pub fn range(mut self, min: f32, max: f32) -> Self {
+        self.min = min;
+        self.max = max;
+        self
+    }
+
+    /// Small text under the number, such as "of 100 points".
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = label.into();
+        self
+    }
+}
+
+impl RenderOnce for TickGauge {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let how = self.motion.unwrap_or_else(|| defaults(cx));
+        let view = on_view(&self.id, window, cx);
+        let span = (self.max - self.min).max(0.0001);
+        let target = ((self.value - self.min) / span).clamp(0.0, 1.0);
+        let share = tween(
+            sub_id(&self.id, "data"),
+            vec![target],
+            how.duration_ms,
+            how.easing,
+            window,
+            cx,
+        )[0];
+        let diameter = self.diameter;
+        let ink = if self.inverted { t.bg } else { t.fg };
+        let lit = self.colors.first().copied().unwrap_or(ink);
+        let dim = ink.opacity(0.22);
+        let (ticks, knob, min, value) = (self.ticks.max(2), self.knob, self.min, self.value);
+        let (label, muted, shown) = (self.label, ink.opacity(0.65), view.shown);
+        let timing = Timing::new(how, 1);
+        const START: f32 = -0.8 * PI;
+        const SWEEP: f32 = 1.6 * PI;
+
+        div().relative().size(px(diameter)).child(view.probe()).child(
+            div().relative().size_full().with_animation(
+                view.key.clone(),
+                timing.animation(),
+                move |d, clock| {
+                    let beat = timing.beat(clock, shown);
+                    let swing = beat.grow(0).clamp(0.0, 1.0);
+                    let alpha = beat.alpha(0);
+                    let v = (share * swing).clamp(0.0, 1.0);
+                    let count = if beat.item(0) >= 1.0 { value } else { (min + (value - min) * swing).round() };
+                    beat.frame(d)
+                        .child(canvas_of(move |b, window, _| {
+                            let c = b.center();
+                            let outer = diameter / 2.0 - 6.0;
+                            let lit_to = v * (ticks - 1) as f32;
+                            for i in 0..ticks {
+                                let a = START + SWEEP * i as f32 / (ticks - 1) as f32;
+                                let on = (i as f32) <= lit_to;
+                                // Lit marks are longer; the last lit one leans into the knob.
+                                let len = if on { 13.0 } else { 9.0 };
+                                let pop = beat.raw(beat.start(0) + 8.0 * i as f32, 240.0);
+                                let (r_out, r_in) = (outer, outer - len * pop);
+                                let color = if on { lit } else { dim };
+                                line(
+                                    window,
+                                    &[polar(c, r_in, a), polar(c, r_out, a)],
+                                    if on { 2.4 } else { 1.8 },
+                                    color.opacity(alpha * pop),
+                                );
+                            }
+                            if knob && swing > 0.0 {
+                                let a = START + SWEEP * v;
+                                let p = polar(c, outer + 3.0, a);
+                                disc(window, p, 8.0, ink.opacity(alpha));
+                                disc(window, p, 3.5, if ink == t.bg { t.fg } else { t.bg });
+                            }
+                        }))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(diameter * 0.34))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .text_color(ink)
+                                .child(
+                                    div()
+                                        .text_size(px(diameter * 0.22))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(fmt_num(count)),
+                                )
+                                .child(div().text_size(px(11.0)).text_color(muted).child(label.clone())),
+                        )
                 },
             ),
         )

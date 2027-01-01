@@ -50,6 +50,14 @@ pub fn horizontal(mut self) -> Self
 pub fn color_by(mut self, f: impl Fn(usize, usize, f32) -> Option<Hsla> + 'static) -> Self
 ```
 
+### BarFill
+
+How the bars of a [`BarChart`] are filled.
+
+```rust
+BarFill::{Solid, Gradient, Hatched, HatchedFocus}
+```
+
 ### StackedBar
 
 A [`BarChart`] with its series piled up.
@@ -121,6 +129,16 @@ pub fn new(id: impl Into<ElementId>) -> Self
 pub fn range(mut self, min: f32, max: f32) -> Self
 pub fn label(mut self, label: impl Into<SharedString>) -> Self
 pub fn zone(mut self, upper: f32, tone: Tone) -> Self
+```
+
+### TickGauge
+
+A dial made of tick marks: the ticks up to the value light up and a knob rides the end. For a score out of 100 in a stat tile.
+
+```rust
+pub fn new(id: impl Into<ElementId>) -> Self
+pub fn range(mut self, min: f32, max: f32) -> Self
+pub fn label(mut self, label: impl Into<SharedString>) -> Self
 ```
 
 ### Sparkline

@@ -78,6 +78,8 @@ A pill shaped search box. Escape clears it.
 pub fn new(id: impl Into<ElementId>) -> Self
 pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self
 pub fn loading(mut self, loading: bool) -> Self
+pub fn clear_when(mut self, token: u64) -> Self
+pub fn focus_when(mut self, token: u64) -> Self
 pub fn shortcut(mut self, shortcut: impl Into<SharedString>) -> Self
 pub fn on_change(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self
 pub fn on_submit(mut self, f: impl Fn(&SharedString, &mut Window, &mut App) + 'static) -> Self

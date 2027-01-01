@@ -66,6 +66,98 @@ impl Accent {
     }
 }
 
+/// A ready-made look: colours for surfaces, text and accent. Pair with a [`Mode`] of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Preset {
+    /// Warm grey page, white cards, black accent.
+    LightMono,
+    /// Sand page, cream cards, a coral to pink gradient accent.
+    SoftGradient,
+    /// The dark default.
+    Dark,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 3] = [Preset::LightMono, Preset::SoftGradient, Preset::Dark];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::LightMono => "Light mono",
+            Preset::SoftGradient => "Soft gradient",
+            Preset::Dark => "Dark",
+        }
+    }
+
+    pub fn mode(self) -> Mode {
+        match self {
+            Preset::Dark => Mode::Dark,
+            _ => Mode::Light,
+        }
+    }
+}
+
+/// How much room things take: padding in cards and rows scales with it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Density {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+impl Density {
+    pub const ALL: [Density; 3] = [Density::Compact, Density::Comfortable, Density::Spacious];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Density::Compact => "Compact",
+            Density::Comfortable => "Comfortable",
+            Density::Spacious => "Spacious",
+        }
+    }
+
+    /// Multiplier for paddings and gaps.
+    pub fn scale(self) -> f32 {
+        match self {
+            Density::Compact => 0.75,
+            Density::Comfortable => 1.0,
+            Density::Spacious => 1.3,
+        }
+    }
+}
+
+/// How deep the drop shadows are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Shadows {
+    None,
+    Soft,
+    #[default]
+    Normal,
+    Strong,
+}
+
+impl Shadows {
+    pub const ALL: [Shadows; 4] = [Shadows::None, Shadows::Soft, Shadows::Normal, Shadows::Strong];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Shadows::None => "None",
+            Shadows::Soft => "Soft",
+            Shadows::Normal => "Normal",
+            Shadows::Strong => "Strong",
+        }
+    }
+
+    fn strength(self) -> f32 {
+        match self {
+            Shadows::None => 0.0,
+            Shadows::Soft => 0.5,
+            Shadows::Normal => 1.0,
+            Shadows::Strong => 1.8,
+        }
+    }
+}
+
 /// The meaning of a colour, for buttons, badges, alerts and the like.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tone {
@@ -101,6 +193,10 @@ pub struct Theme {
     pub info: Hsla,
     /// Base corner radius in pixels.
     pub radius: f32,
+    /// The far end of the accent where a gradient is drawn; the same as `accent` when flat.
+    pub accent_to: Hsla,
+    pub density: Density,
+    pub shadows: Shadows,
     pub font_family: SharedString,
     pub mono_family: SharedString,
 }
@@ -136,9 +232,50 @@ impl Theme {
             danger: pick(0xf0555c, 0xd23a42),
             info: pick(0x4aa8ff, 0x1c7ed6),
             radius: 10.0,
+            accent_to: pick(accent_dark, accent_light),
+            density: Density::Comfortable,
+            shadows: Shadows::Normal,
             font_family: SANS.into(),
             mono_family: MONO.into(),
         }
+    }
+
+    /// A theme in the colours of `preset`.
+    pub fn from_preset(preset: Preset, accent: Accent) -> Self {
+        let mut t = Theme::new(preset.mode(), accent);
+        let set = |c: &mut Hsla, v: u32| *c = hex(v);
+        match preset {
+            Preset::Dark => {}
+            Preset::LightMono => {
+                set(&mut t.bg, 0xeeedeb);
+                set(&mut t.surface, 0xffffff);
+                set(&mut t.surface_raised, 0xf5f4f2);
+                set(&mut t.surface_sunken, 0xe6e5e2);
+                set(&mut t.border, 0xe7e5e1);
+                set(&mut t.border_strong, 0xcfccc6);
+                set(&mut t.fg, 0x111111);
+                set(&mut t.fg_muted, 0x55534f);
+                set(&mut t.fg_subtle, 0x8d8a84);
+                set(&mut t.accent, 0x111111);
+                t.accent_to = t.accent;
+                t.radius = 16.0;
+            }
+            Preset::SoftGradient => {
+                set(&mut t.bg, 0xe9e6e1);
+                set(&mut t.surface, 0xf8f6f3);
+                set(&mut t.surface_raised, 0xf1eeea);
+                set(&mut t.surface_sunken, 0xe2dfd9);
+                set(&mut t.border, 0xe4e0da);
+                set(&mut t.border_strong, 0xcdc8c0);
+                set(&mut t.fg, 0x141823);
+                set(&mut t.fg_muted, 0x5b5e68);
+                set(&mut t.fg_subtle, 0x8f9199);
+                set(&mut t.accent, 0xf0645a);
+                set(&mut t.accent_to, 0xee4d9b);
+                t.radius = 20.0;
+            }
+        }
+        t
     }
 
     pub fn is_dark(&self) -> bool {
@@ -161,22 +298,33 @@ impl Theme {
         self.tone(tone).opacity(if self.is_dark() { 0.18 } else { 0.12 })
     }
 
-    /// Colours for chart series and avatars; `ix` wraps around.
+    /// Colours for chart series and avatars; `ix` wraps around. The accent comes first and no
+    /// other colour is close to it, so two series never look alike.
     pub fn series(&self, ix: usize) -> Hsla {
-        [
-            self.accent,
-            self.info,
-            self.success,
-            self.warning,
-            self.danger,
-            hex(0xc084fc),
-            hex(0x2dd4bf),
-            hex(0xf472b6),
-        ][ix % 8]
+        const SPARE: [u32; 11] = [
+            0x4aa8ff, 0x3ecf8e, 0xf0a83a, 0xf0555c, 0xc084fc, 0x2dd4bf, 0xf472b6, 0xa3e635, 0xfb923c, 0x94a3b8,
+            0x818cf8,
+        ];
+
+        let near = |c: Hsla| {
+            let d = (c.h - self.accent.h).abs();
+            d.min(1.0 - d) < 0.05 && c.s > 0.2 && self.accent.s > 0.2
+        };
+        let others: Vec<Hsla> = SPARE.iter().map(|c| hex(*c)).filter(|c| !near(*c)).collect();
+        // The accent, then the others; the cycle is one colour shorter when one is left out.
+        match ix % (others.len() + 1) {
+            0 => self.accent,
+            k => others[k - 1],
+        }
+    }
+
+    /// Padding or gap `px` scaled by the density.
+    pub fn space(&self, px: f32) -> f32 {
+        (px * self.density.scale()).round()
     }
 
     fn drop(&self, y: f32, blur: f32, alpha: f32) -> BoxShadow {
-        let alpha = if self.is_dark() { alpha * 2.2 } else { alpha };
+        let alpha = if self.is_dark() { alpha * 2.2 } else { alpha } * self.shadows.strength();
         BoxShadow {
             color: hsla(0.0, 0.0, 0.0, alpha.min(1.0)),
             offset: point(px(0.0), px(y)),
@@ -187,14 +335,23 @@ impl Theme {
     }
 
     pub fn shadow_sm(&self) -> Vec<BoxShadow> {
+        if self.shadows == Shadows::None {
+            return Vec::new();
+        }
         vec![self.drop(1.0, 3.0, 0.10)]
     }
 
     pub fn shadow_md(&self) -> Vec<BoxShadow> {
+        if self.shadows == Shadows::None {
+            return Vec::new();
+        }
         vec![self.drop(2.0, 6.0, 0.08), self.drop(8.0, 20.0, 0.10)]
     }
 
     pub fn shadow_lg(&self) -> Vec<BoxShadow> {
+        if self.shadows == Shadows::None {
+            return Vec::new();
+        }
         vec![self.drop(6.0, 14.0, 0.10), self.drop(20.0, 48.0, 0.18)]
     }
 
@@ -251,8 +408,78 @@ pub fn customize(change: impl Fn(&mut Theme) + 'static, cx: &mut App) {
     set(build(mode, accent, cx), cx);
 }
 
+/// Everything a settings panel changes; kept across mode and accent switches.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    /// `None` is the classic light or dark theme of the mode.
+    pub preset: Option<Preset>,
+    /// `None` keeps what the preset or mode decides.
+    pub radius: Option<f32>,
+    pub density: Density,
+    pub shadows: Shadows,
+}
+
+impl Global for Look {}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look {
+            preset: None,
+            radius: None,
+            density: Density::Comfortable,
+            shadows: Shadows::Normal,
+        }
+    }
+}
+
+/// The current look.
+pub fn look(cx: &App) -> Look {
+    cx.try_global::<Look>().copied().unwrap_or_default()
+}
+
+fn set_look(look: Look, cx: &mut App) {
+    cx.set_global(look);
+    let (mode, accent) = (cx.theme().mode, cx.theme().accent_name);
+    set(build(mode, accent, cx), cx);
+}
+
+/// Switch to a preset: colours, mode and its own corner radius.
+pub fn set_preset(preset: Preset, cx: &mut App) {
+    let next = Look {
+        preset: Some(preset),
+        radius: None,
+        ..look(cx)
+    };
+    cx.set_global(next);
+    let accent = cx.theme().accent_name;
+    set(build(preset.mode(), accent, cx), cx);
+}
+
+/// Corner radius of the base theme; cards and buttons follow.
+pub fn set_radius(radius: f32, cx: &mut App) {
+    set_look(Look { radius: Some(radius), ..look(cx) }, cx);
+}
+
+pub fn set_density(density: Density, cx: &mut App) {
+    set_look(Look { density, ..look(cx) }, cx);
+}
+
+pub fn set_shadows(shadows: Shadows, cx: &mut App) {
+    set_look(Look { shadows, ..look(cx) }, cx);
+}
+
 fn build(mode: Mode, accent: Accent, cx: &App) -> Theme {
-    let mut theme = Theme::new(mode, accent);
+    let look = look(cx);
+    let mut theme = match look.preset.filter(|p| p.mode() == mode) {
+        Some(preset) => Theme::from_preset(preset, accent),
+        None => Theme::new(mode, accent),
+    };
+    // A preset keeps its own accent; the accent choice only applies to the classic themes.
+    if let Some(r) = look.radius {
+        theme.radius = r;
+    }
+    theme.density = look.density;
+    theme.shadows = look.shadows;
     if let Some(custom) = cx.try_global::<Custom>() {
         (custom.0)(&mut theme);
     }
@@ -276,6 +503,10 @@ pub fn set(theme: Theme, cx: &mut App) {
 
 pub fn set_mode(mode: Mode, cx: &mut App) {
     let accent = cx.theme().accent_name;
+    // A preset belongs to one mode: leaving it returns to the classic themes.
+    if look(cx).preset.is_some_and(|p| p.mode() != mode) {
+        cx.set_global(Look { preset: None, ..look(cx) });
+    }
     set(build(mode, accent, cx), cx);
 }
 

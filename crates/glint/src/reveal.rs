@@ -285,6 +285,14 @@ pub struct OnView {
 }
 
 impl OnView {
+    /// Play the entrance again whenever `replay` changes (when it is set).
+    pub fn replayed(mut self, replay: &Option<gpui::SharedString>) -> Self {
+        if let Some(key) = replay {
+            self.key = sub_id(&self.key, key);
+        }
+        self
+    }
+
     /// Put this inside a `.relative()` parent covering the component.
     pub fn probe(&self) -> impl IntoElement + use<> {
         let seen = self.seen.clone();

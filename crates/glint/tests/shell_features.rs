@@ -11,6 +11,7 @@ use glint::{
         layout::{GridArea, GridItem, GridLayoutState},
         motion_fx::Carousel,
         navigation::{NavItem, Pagination, Sidebar, Tab, Tabs},
+        shell::Shell,
         overlays::{
             AlertDialog, Command, CommandPalette, Dialog, DialogHost, Popover, Toast, ToastStack,
             clear_toasts, dismiss_toast, open_dialog, toast, toast_showing,
@@ -189,6 +190,31 @@ fn sidebar_numbers_nested_items_and_walks_with_keys(app: &mut TestAppContext) {
     press(cx, "down");
     press(cx, "enter");
     assert_eq!(*log.borrow(), [4, 4]);
+}
+
+#[gpui::test]
+fn shell_side_menu_selects_a_screen(app: &mut TestAppContext) {
+    let log = Log::<usize>::default();
+    let l = log.clone();
+    let cx = show(app, move || {
+        let l = l.clone();
+        div().h(px(400.0)).child(
+            Shell::new("App", "folder")
+                .item("house", "Home")
+                .item("inbox", "Inbox")
+                .on_select(move |ix, _, _| l.borrow_mut().push(ix)),
+        )
+    });
+    // Past the title bar's buttons to the menu.
+    for _ in 0..6 {
+        press(cx, "tab");
+        press(cx, "down");
+        press(cx, "enter");
+        if !log.borrow().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(log.borrow().first(), Some(&1));
 }
 
 #[gpui::test]

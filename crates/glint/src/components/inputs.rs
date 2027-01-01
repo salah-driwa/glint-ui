@@ -928,6 +928,8 @@ pub struct SearchField {
     placeholder: SharedString,
     loading: bool,
     shortcut: Option<SharedString>,
+    clear_when: Option<u64>,
+    focus_when: Option<u64>,
     on_change: Option<ValueHandler<SharedString>>,
     on_submit: Option<ValueHandler<SharedString>>,
 }
@@ -939,6 +941,8 @@ impl SearchField {
             placeholder: "Search".into(),
             loading: false,
             shortcut: None,
+            clear_when: None,
+            focus_when: None,
             on_change: None,
             on_submit: None,
         }
@@ -951,6 +955,20 @@ impl SearchField {
 
     pub fn loading(mut self, loading: bool) -> Self {
         self.loading = loading;
+        self
+    }
+
+    /// Empty the box from outside: every time this number changes the text is cleared (and
+    /// `on_change` hears of it). Count up, for example on a "reset filters" button.
+    pub fn clear_when(mut self, token: u64) -> Self {
+        self.clear_when = Some(token);
+        self
+    }
+
+    /// Focus the box from outside: every time this number changes it takes the focus, for
+    /// example from a keyboard shortcut.
+    pub fn focus_when(mut self, token: u64) -> Self {
+        self.focus_when = Some(token);
         self
     }
 
@@ -984,6 +1002,28 @@ impl RenderOnce for SearchField {
         });
         let value = state.read(cx).value();
         let focused = state.read(cx).focus_handle(cx).is_focused(window);
+
+        // Tokens from outside: act once each time one changes.
+        let seen = keyed(sub_id(&id, "tokens"), window, cx, || (self.clear_when, self.focus_when));
+        let (was_clear, was_focus) = *seen.read(cx);
+        if was_clear != self.clear_when || was_focus != self.focus_when {
+            let (do_clear, do_focus) = (was_clear != self.clear_when, was_focus != self.focus_when);
+            let next = (self.clear_when, self.focus_when);
+            seen.update(cx, |s, _| *s = next);
+            let (state, change) = (state.clone(), self.on_change.clone());
+            window.defer(cx, move |window, cx| {
+                if do_clear {
+                    state.update(cx, |s, cx| s.set_value("", window, cx));
+                    if let Some(change) = &change {
+                        change(&SharedString::default(), window, cx);
+                    }
+                }
+                if do_focus {
+                    let handle = state.read(cx).focus_handle(cx);
+                    handle.focus(window, cx);
+                }
+            });
+        }
 
         let clear: Rc<dyn Fn(&mut Window, &mut App)> = {
             let (state, change) = (state.clone(), self.on_change);

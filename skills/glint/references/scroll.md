@@ -13,6 +13,7 @@ ScrollbarVisibility::{Always, Hover}
 Colours left `None` follow the theme.
 
 ```rust
+pub fn standard() -> Self
 pub fn width(mut self, width: f32) -> Self
 pub fn hover_width(mut self, width: f32) -> Self
 pub fn thumb(mut self, color: Hsla) -> Self

@@ -5,12 +5,24 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# The window launcher, picture cache and data folder: network and disk, so not for the web.
+desktop = ["dep:anyhow", "dep:futures", "dep:gpui_platform", "dep:serde", "dep:serde_json", "dep:ureq"]
+
 [dependencies]
 gpui.workspace = true
 gpui-kit.workspace = true
 image.workspace = true
 smallvec.workspace = true
 web-time.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+anyhow = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
 
 [lints]
 workspace = true

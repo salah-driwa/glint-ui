@@ -2,8 +2,9 @@
 
 - [actions.md](actions.md) (`glint::components::actions`): IconButton, ButtonGroup, ToggleButton, ToggleGroup, SplitButton, FloatingActionButton, CopyButton, RippleButton, ShimmerButton, GlowButton, HoldToConfirmButton, SlideToConfirm, ButtonStatus, StatefulButton, Link
 - [ai.md](ai.md) (`glint::components::ai`): ChatRole, ChatBubble, MessageList, PromptInput, SuggestionChips, ThinkingIndicator, StreamingText, ReasoningPanel, ToolStatus, ToolCallCard, PlanSteps, Source, SourcesList, InlineCitation, ModelOption, ModelSelector, TermLine, Terminal, TestStatus, TestCase, TestResults, VoicePhase, VoicePill
+- [appearance.md](appearance.md) (`glint::components::appearance`): LayoutMode, AppearancePanel, Widget, WidgetBoard
 - [button.md](button.md) (`glint::components::button`): ButtonVariant, Size, Button
-- [charts.md](charts.md) (`glint::components::charts`): Curve, Series, LineChart, AreaChart, BarChart, StackedBar, BarsList, DonutChart, PieChart, RadarChart, RadialBar, Gauge, Sparkline, ScatterChart, Candle, CandlestickChart, FunnelChart, Treemap, SankeyDiagram
+- [charts.md](charts.md) (`glint::components::charts`): Curve, Series, LineChart, AreaChart, BarChart, BarFill, StackedBar, BarsList, DonutChart, PieChart, RadarChart, RadialBar, Gauge, TickGauge, Sparkline, ScatterChart, Candle, CandlestickChart, FunnelChart, Treemap, SankeyDiagram
 - [controls.md](controls.md) (`glint::components::controls`): Switch, IconSwitch, Checkbox, CheckboxGroup, RadioGroup, RadioCards, SegmentedControl, Slider, RangeSlider, ElasticSlider, AngleDial, Rating, EmojiRating, Stepper, Chip
 - [data.md](data.md) (`glint::components::data`): Density, ColumnAlign, Column, Cell, Table, DataTable, VirtualList, TreeNode, Tree, FileTree, TimelineItem, Timeline, Descriptions, Stat, BadgeVariant, Badge, BadgeGroup, Indicator, Tag, Avatar, AvatarGroup, Kbd, CodeBlock, JsonViewer, DiffView, KanbanCard, KanbanColumn, KanbanBoard, SortableItem, SortableList, SwipeAction, SwipeRow
 - [datatable.md](datatable.md) (`glint::components::datatable`): GridSort, DataGrid
@@ -11,15 +12,20 @@
 - [feedback.md](feedback.md) (`glint::components::feedback`): AlertVariant, Alert, Callout, Progress, RingProgress, SemiCircleProgress, Meter, SpinnerKind, Spinner, Skeleton, LoadingOverlay, EmptyState, ResultView, MultiStepLoader, StatusDot, LiquidGauge
 - [history.md](history.md) (`glint::components::history`): 
 - [inputs.md](inputs.md) (`glint::components::inputs`): TextField, MaskedInput, TextareaField, PasswordField, SearchField, NumberField, PinInput, TagsInput, InputGroup, VanishingPlaceholderInput, Field, Fieldset, Form, FileDropzone, FileItem, FileList, SignaturePad, ColorPicker, ColorSwatches
-- [layout.md](layout.md) (`glint::components::layout`): CardVariant, Card, Panel, StackAlign, Stack, Grid, BentoCell, BentoGrid, Masonry, Divider, AspectRatio, Collapsible, AccordionItem, Accordion, Spoiler, ScrollArea, ScrollShadow, Splitter, SplitPane, SplitPanes, Resizable, DeviceFrame
+- [layout.md](layout.md) (`glint::components::layout`): CardVariant, CardHover, Card, Panel, StackAlign, Stack, Grid, BentoCell, BentoGrid, Masonry, Divider, AspectRatio, Collapsible, AccordionItem, Accordion, Spoiler, ScrollArea, ScrollShadow, Splitter, SplitPane, SplitPanes, Resizable, DeviceFrame
 - [list.md](list.md) (`glint::components::list`): ListRow, List
+- [loading.md](loading.md) (`glint::components::loading`): Load, Preview
 - [motion_fx.md](motion_fx.md) (`glint::components::motion_fx`): Enter, FadeIn, Stagger, Presence, Marquee, AnimatedList, BorderBeam, ShineBorder, SpotlightCard, GlowCard, LiftCard, FlipCard, CardStack, ExpandableCard, Carousel, CompareSlider, Confetti, Particles, Meteors, OrbitingIcons, AnimatedBeam, Magnetic, Lens
-- [navigation.md](navigation.md) (`glint::components::navigation`): Tab, TabsVariant, Tabs, Breadcrumbs, Pagination, Step, Steps, NavItem, Sidebar, Navbar, FloatingDock, Menubar, TableOfContents, BottomNav, Burger, BackToTop
+- [navigation.md](navigation.md) (`glint::components::navigation`): Tab, TabsVariant, Tabs, Breadcrumbs, Pagination, Step, Steps, NavItem, SidebarMode, Side, Sidebar, Navbar, FloatingDock, Menubar, TableOfContents, BottomNav, Burger, BackToTop
 - [overlays.md](overlays.md) (`glint::components::overlays`): Placement, Dialog, DialogHost, AlertDialog, Side, Drawer, BottomSheet, Popover, Popconfirm, Tooltip, HoverCard, MenuItem, DropdownMenu, ContextMenu, Command, CommandPalette, Toast, ToastCorner, ToastVariant, ToastStack, NotificationBanner, TourStep, Tour, LightboxItem, Lightbox
 - [pickers.md](pickers.md) (`glint::components::pickers`): SelectOption, Select, MultiSelect, Combobox, ListBox, CascadeNode, Cascader, TreeItem, TreeSelect, Transfer, Mentions, IconPicker, EmojiPicker
+- [pictures.md](pictures.md) (`glint::components::pictures`): 
+- [shell.md](shell.md) (`glint::components::shell`): PageTransition, Shell
+- [sidenav.md](sidenav.md) (`glint::components::sidenav`): SideNavStyle, NavHover, NavIndicator, Spacing, SideNav
+- [skeletons.md](skeletons.md) (`glint::components::skeletons`): 
 - [text.md](text.md) (`glint::components::text`): Markdown
 - [text_fx.md](text_fx.md) (`glint::components::text_fx`): Typewriter, TextGenerate, FlipWords, NumberTicker, RollingDigits, SplitText, GradientText, ShinyText, GlitchText, DecryptedText, WaveText, MarkerHighlight, SparklesText, SplitFlap
 - [workbench.md](workbench.md) (`glint::components::workbench`): Label, Picture, Upload, Attachment, MarkerKind, Marker, Autocomplete, Toolbar, StatusItem, StatusBar, SettingRow, Settings, Questionnaire, CodeEditor, DockSide, DockLayout, TitleBar
 - [reveal.md](reveal.md) (`glint::reveal`): Entrance, Easing, Motion, OnView, Appear
 - [scroll.md](scroll.md) (`glint::scroll`): ScrollbarVisibility, ScrollbarStyle, Scrollbar, ScrollView
-- [theme.md](theme.md) (`glint::theme`): Mode, Accent, Tone, Theme
+- [theme.md](theme.md) (`glint::theme`): Mode, Accent, Preset, Density, Shadows, Tone, Theme

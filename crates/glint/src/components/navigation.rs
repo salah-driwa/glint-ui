@@ -110,6 +110,8 @@ pub enum TabsVariant {
     #[default]
     Underline,
     Pill,
+    /// A rounded bar with the chosen tab as a solid dark pill that glides along: a top navigation.
+    Solid,
 }
 
 /// A row of choices with a marker that slides to the chosen one. Draw the panel yourself.
@@ -211,7 +213,8 @@ fn tab_step(key: &str, from: usize, enabled: &[bool]) -> Option<usize> {
 impl RenderOnce for Tabs {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme().clone();
-        let pill = self.variant == TabsVariant::Pill;
+        let solid = self.variant == TabsVariant::Solid;
+        let pill = self.variant == TabsVariant::Pill || solid;
         let track = trigger_bounds(sub_id(&self.id, "track"), window, cx);
         let bounds: Vec<_> = (0..self.tabs.len())
             .map(|i| trigger_bounds(sub_id(&self.id, format!("tab-{i}")), window, cx))
@@ -262,10 +265,14 @@ impl RenderOnce for Tabs {
             let height = f32::from(item.size.height);
             let id = sub_id(&self.id, "marker");
             Some(if pill {
-                let shape = div()
-                    .bg(t.surface)
-                    .rounded(px(t.radius - 2.0))
-                    .shadow(t.shadow_sm());
+                let shape = if solid {
+                    div().bg(t.fg).rounded_full().shadow(t.shadow_sm())
+                } else {
+                    div()
+                        .bg(t.surface)
+                        .rounded(px(t.radius - 2.0))
+                        .shadow(t.shadow_sm())
+                };
                 glider(&id, x, width, y, height, shape)
             } else {
                 let shape = div().bg(t.accent).rounded(px(2.0));
@@ -278,14 +285,22 @@ impl RenderOnce for Tabs {
             .flex()
             .flex_none()
             .gap(px(if pill { 2.0 } else { 4.0 }))
-            .when(pill, |d| d.p(px(3.0)).rounded(px(t.radius)).bg(t.surface_sunken))
+            .when(pill && !solid, |d| d.p(px(3.0)).rounded(px(t.radius)).bg(t.surface_sunken))
+            .when(solid, |d| {
+                d.p(px(4.0))
+                    .rounded_full()
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow(t.shadow_sm())
+            })
             .when(!pill && !self.plain, |d| d.border_b_1().border_color(t.border))
             .child(measure(&track))
             .children(marker);
         for (i, tab) in self.tabs.into_iter().enumerate() {
             let on = i == self.selected;
             let off = tab.disabled;
-            let ink = if on { t.fg } else { t.fg_muted };
+            let ink = if on && solid { t.bg } else if on { t.fg } else { t.fg_muted };
             let change = self.on_change.clone();
             let ring = focus_ring(&t);
             let close = self.on_close.clone().filter(|_| tab.closable && !off);
@@ -299,8 +314,9 @@ impl RenderOnce for Tabs {
                     .items_center()
                     .gap(px(6.0))
                     .h(px(if pill { 30.0 } else { 36.0 }))
-                    .px(px(12.0))
-                    .rounded(px(t.radius - 2.0))
+                    .px(px(if solid { 16.0 } else { 12.0 }))
+                    .when(solid, |d| d.rounded_full())
+                    .when(!solid, |d| d.rounded(px(t.radius - 2.0)))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink)
@@ -308,7 +324,7 @@ impl RenderOnce for Tabs {
                     .when(!off, |d| {
                         // Only the chosen tab is a Tab stop; the arrows do the rest.
                         d.cursor_pointer()
-                            .hover(|s| s.text_color(t.fg))
+                            .when(!solid || !on, |d| d.hover(|s| s.text_color(t.fg)))
                             .track_focus(&handles[i].clone().tab_index(0).tab_stop(on))
                             .focus_visible(move |s| s.shadow(ring))
                             .on_key_down(move |e: &KeyDownEvent, window, cx| {
@@ -896,6 +912,9 @@ pub struct NavItem {
     suffix: Option<Draw>,
     disabled: bool,
     closed: bool,
+    avatar: Option<SharedString>,
+    unread: bool,
+    limit: Option<usize>,
 }
 
 impl NavItem {
@@ -909,6 +928,9 @@ impl NavItem {
             suffix: None,
             disabled: false,
             closed: false,
+            avatar: None,
+            unread: false,
+            limit: None,
         }
     }
 
@@ -933,6 +955,35 @@ impl NavItem {
     pub fn closed(mut self) -> Self {
         self.closed = true;
         self
+    }
+
+    /// A picture from this address in place of the icon, such as a channel or a person
+    /// (used by `SideNav`).
+    pub fn avatar(mut self, url: impl Into<SharedString>) -> Self {
+        self.avatar = Some(url.into());
+        self
+    }
+
+    /// A small dot at the end of the row for something new (used by `SideNav`).
+    pub fn unread(mut self, unread: bool) -> Self {
+        self.unread = unread;
+        self
+    }
+
+    /// Show only the first `n` nested items, then a "Show more" row (used by `SideNav`).
+    pub fn show_first(mut self, n: usize) -> Self {
+        self.limit = Some(n);
+        self
+    }
+
+    /// Picture, unread dot, folded at the start, and the limit of nested items shown.
+    pub(crate) fn extras(&self) -> (Option<&SharedString>, bool, bool, Option<usize>) {
+        (self.avatar.as_ref(), self.unread, self.closed, self.limit)
+    }
+
+    /// What a row needs: icon, label, badge and nested items.
+    pub(crate) fn parts(&self) -> (&SharedString, &SharedString, Option<&SharedString>, &[NavItem]) {
+        (&self.icon, &self.label, self.badge.as_ref(), &self.children)
     }
 
     /// Something at the right end of the row, drawn each frame.
@@ -1012,6 +1063,46 @@ fn nav_rows(
     (rows, mark)
 }
 
+/// How much of a [`Sidebar`] shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SidebarMode {
+    /// Icons and names.
+    #[default]
+    Expanded,
+    /// A narrow column of icons, flush with the edge.
+    Rail,
+    /// A rounded bar of icons that floats away from the edges, like a dock.
+    Floating,
+    /// Slid away; it takes no room.
+    Hidden,
+}
+
+impl SidebarMode {
+    pub const ALL: [SidebarMode; 4] = [
+        SidebarMode::Expanded,
+        SidebarMode::Rail,
+        SidebarMode::Floating,
+        SidebarMode::Hidden,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SidebarMode::Expanded => "Expanded",
+            SidebarMode::Rail => "Rail",
+            SidebarMode::Floating => "Floating",
+            SidebarMode::Hidden => "Hidden",
+        }
+    }
+}
+
+/// Which edge a sidebar sits at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
+}
+
 /// A side menu that narrows to icons. Give it a parent with a height. Items are numbered in
 /// the order they are added, nested ones right after their parent.
 #[derive(IntoElement)]
@@ -1021,6 +1112,8 @@ pub struct Sidebar {
     items: Vec<NavItem>,
     selected: usize,
     collapsed: bool,
+    mode: Option<SidebarMode>,
+    side: Side,
     header: Option<AnyElement>,
     footer: Option<AnyElement>,
     on_select: Option<ValueHandler<usize>>,
@@ -1035,11 +1128,26 @@ impl Sidebar {
             items: Vec::new(),
             selected: 0,
             collapsed: false,
+            mode: None,
+            side: Side::Left,
             header: None,
             footer: None,
             on_select: None,
             on_toggle: None,
         }
+    }
+
+    /// Expanded, rail, floating or hidden; the app can change it at any time and the bar glides
+    /// between them. Overrides `collapsed`.
+    pub fn mode(mut self, mode: SidebarMode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// The edge it sits at, which decides where its border and shadow fall.
+    pub fn side(mut self, side: Side) -> Self {
+        self.side = side;
+        self
     }
 
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
@@ -1093,9 +1201,18 @@ impl RenderOnce for Sidebar {
         const HEADING: f32 = 26.0;
         const GAP: f32 = 2.0;
         const WIDE: f32 = 220.0;
-        const NARROW: f32 = 60.0;
+        // Icons sit 12px in from the row edge in both states, so they never shift: 2*8 + 2*12 + 17.
+        const NARROW: f32 = 57.0;
         let t = cx.theme().clone();
-        let collapsed = self.collapsed;
+        let mode = self.mode.unwrap_or(if self.collapsed {
+            SidebarMode::Rail
+        } else {
+            SidebarMode::Expanded
+        });
+        let collapsed = mode != SidebarMode::Expanded;
+        let floating = mode == SidebarMode::Floating;
+        let hidden = mode == SidebarMode::Hidden;
+        let side = self.side;
         let shown = if collapsed { 0.0 } else { 1.0 };
         let fade = |part: String, el: Div| {
             el.with_spring(
@@ -1271,6 +1388,7 @@ impl RenderOnce for Sidebar {
             });
         }
 
+        let has_header = self.on_toggle.is_some() || self.title.is_some();
         let toggle = self.on_toggle.map(|toggle| {
             Button::new(sub_id(&self.id, "toggle"))
                 .icon(if collapsed {
@@ -1303,19 +1421,36 @@ impl RenderOnce for Sidebar {
                 .map(|el| div().flex().flex_col().flex_none().child(el))
         };
 
-        div()
-            .h_full()
+        let width = match mode {
+            SidebarMode::Expanded => WIDE,
+            SidebarMode::Rail => NARROW,
+            SidebarMode::Floating => NARROW - 8.0,
+            SidebarMode::Hidden => 0.0,
+        };
+        let frame = div()
             .flex()
             .flex_col()
             .flex_none()
             .gap(px(8.0))
-            .p(px(8.0))
+            .p(px(if hidden { 0.0 } else { 8.0 }))
             .overflow_hidden()
             .bg(t.surface)
-            .border_r_1()
-            .border_color(t.border)
             .text_color(t.fg)
-            .child(header)
+            .when(!floating, |d| d.h_full())
+            .when(!floating && !hidden, |d| {
+                if side == Side::Left {
+                    d.border_r_1().border_color(t.border)
+                } else {
+                    d.border_l_1().border_color(t.border)
+                }
+            })
+            .when(floating, |d| {
+                d.rounded(px(28.0))
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow(t.shadow_lg())
+            })
+            .children(has_header.then_some(header))
             .children(extra(self.header))
             .child(
                 div()
@@ -1330,8 +1465,23 @@ impl RenderOnce for Sidebar {
             .children(extra(self.footer))
             .with_spring(
                 sub_id(&self.id, "width"),
-                motion::spring(motion::SMOOTH, if collapsed { NARROW } else { WIDE }),
-                |d, v| d.w(px(v)),
+                motion::spring(motion::SMOOTH, width),
+                |d, v| d.w(px(v.max(0.0))),
+            );
+        // A floating bar sits inside a gutter, centred on the height, and glides in from its edge.
+        let gutter = if floating { 12.0 } else { 0.0 };
+        div()
+            .h_full()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .justify_center()
+            .opacity(if hidden { 0.0 } else { 1.0 })
+            .child(frame)
+            .with_spring(
+                sub_id(&self.id, "gutter"),
+                motion::spring(motion::SMOOTH, gutter),
+                |d, v| d.px(px(v.max(0.0))),
             )
     }
 }

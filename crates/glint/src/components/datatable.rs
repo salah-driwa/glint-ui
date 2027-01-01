@@ -131,6 +131,7 @@ type ColumnWidths = ValueHandler<Vec<(SharedString, f32)>>;
 #[derive(Default, Clone)]
 struct Events {
     on_select: Option<Keys>,
+    pointer_only: bool,
     on_sort: Option<ValueHandler<Option<GridSort>>>,
     on_open: Option<ValueHandler<SharedString>>,
     on_columns: Option<ColumnWidths>,
@@ -179,6 +180,8 @@ struct Delegate {
     /// The next cleared cursor is our own doing.
     quiet_clear: bool,
     cursor: Option<SharedString>,
+    /// Set while a mouse press is being handled.
+    pointer: Rc<std::cell::Cell<bool>>,
 }
 
 impl Delegate {
@@ -580,7 +583,8 @@ fn hold(delegate: Delegate, window: &mut Window, cx: &mut Context<Holder>) -> Ho
             TableEvent::SelectRow(row) => {
                 let delegate = table.delegate_mut();
                 delegate.cursor = delegate.key_at(*row);
-                if let (false, Some(key)) = (delegate.selectable, delegate.cursor.clone()) {
+                let allowed = !delegate.events.pointer_only || delegate.pointer.get();
+                if let (false, true, Some(key)) = (delegate.selectable, allowed, delegate.cursor.clone()) {
                     delegate.select(BTreeSet::from([key]), window, cx);
                 }
                 cx.notify();
@@ -781,6 +785,13 @@ impl DataGrid {
         self
     }
 
+    /// Report a selection (`on_select`) only for a click, not when the arrow keys move the
+    /// highlight. Without it the arrows select too.
+    pub fn select_on_click(mut self) -> Self {
+        self.events.pointer_only = true;
+        self
+    }
+
     /// Hold the sort yourself.
     pub fn sort(mut self, sort: Option<GridSort>) -> Self {
         self.sort = Some(sort);
@@ -908,6 +919,7 @@ impl RenderOnce for DataGrid {
                 stale: true,
                 quiet_clear: false,
                 cursor: None,
+                pointer: Rc::default(),
             };
             hold(delegate, window, cx)
         });
@@ -1048,8 +1060,16 @@ impl RenderOnce for DataGrid {
         });
 
         let keys = table.clone();
+        let pointer = table.read(cx).delegate().pointer.clone();
+        let (press, release) = (pointer.clone(), pointer);
         let body = div()
             .id(sub_id(&self.id, "keys"))
+            .capture_any_mouse_down(move |_, window, _| {
+                press.set(true);
+                // The selection event is handled before the next frame.
+                let release = release.clone();
+                window.on_next_frame(move |_, _| release.set(false));
+            })
             .w_full()
             .h(px(self.height))
             .on_key_down(move |e: &KeyDownEvent, window, cx| {

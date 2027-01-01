@@ -41,6 +41,7 @@ One table value: what is shown, and what it sorts and filters by.
 
 ```rust
 pub fn text(&self) -> &SharedString
+pub fn sort_key(mut self, key: f64) -> Self
 pub fn custom<E: IntoElement + 'static>( text: impl Into<SharedString>, f: impl Fn(&mut Window, &mut App) -> E + 'static, ) -> Self
 ```
 
@@ -190,6 +191,10 @@ pub fn number(mut self, value: f32, format: impl Fn(f32) -> String + 'static) ->
 pub fn delta(mut self, percent: f32) -> Self
 pub fn icon(mut self, icon: impl Into<SharedString>) -> Self
 pub fn width(mut self, width: f32) -> Self
+pub fn fill(mut self) -> Self
+pub fn chart(mut self, chart: impl IntoElement) -> Self
+pub fn caption(mut self, caption: impl Into<SharedString>) -> Self
+pub fn footer(mut self, footer: impl IntoElement) -> Self
 pub fn tone(mut self, tone: Tone) -> Self
 pub fn variant(mut self, variant: CardVariant) -> Self
 pub fn size(mut self, size: Size) -> Self

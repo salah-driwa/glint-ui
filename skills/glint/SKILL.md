@@ -55,6 +55,19 @@ you need; each has the builder methods and working examples. Do not guess method
 
 - App window: `TitleBar` (open with `TitleBar::window_options()`, and `window_border` on Linux),
   `Sidebar`, `Toolbar`, `StatusBar`, `DockLayout`, `Settings`.
+- A dashboard: `Shell` (follows the app-wide sidebar mode and side), `Tabs` with
+  `TabsVariant::Solid` as the top bar, `Stat` with `.fill()` `.chart(..)` `.caption(..)` in
+  `CardVariant::Inverted` or `Gradient`, `BarChart` with `.fill(BarFill::HatchedFocus)`
+  `.average_line(..)` `.replay_on(..)`, `TickGauge`, and `WidgetBoard` for reorderable tiles.
+  A settings panel is one line: `AppearancePanel::new(id)` or `Shell::settings()`; it drives the
+  preset (`theme::set_preset`), radius, density, shadows, sidebar and layout live.
+- Side menus: `Shell::design(SideNavStyle::..)` or a `SideNav` with `.hover(..)` and
+  `.indicator(..)`; any menu of your own goes in with `Shell::nav(..)`. Screens that wait on data
+  call `loading::screen(cx, normal, skeleton)` so `Shell::preview()` can force every state;
+  `Shell::transition(PageTransition::Rise, 280)` eases each new screen in;
+  `scroll::set_default_style` restyles all scrollbars; `Card::hover_effect` picks the hover.
+- A whole app: `desktop::run` (feature `desktop`: window, theme, picture cache) around a `Shell`.
+- Screens that wait on data: `loading::Load` with a `skeletons` screen; remote images `web_picture`.
 - Large or remote data: `DataGrid` and `List`, which only draw what is on screen. `Table` is for small sets.
 - Markdown or HTML, including streamed answers: `Markdown`.
 - Dates use UTC for "today" unless the app calls `datetime::set_utc_offset(cx, minutes)`.

@@ -2448,6 +2448,7 @@ pub struct Chip {
     label: SharedString,
     icon: Option<SharedString>,
     selected: bool,
+    check: bool,
     on_change: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
     on_remove: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
@@ -2459,6 +2460,7 @@ impl Chip {
             label: label.into(),
             icon: None,
             selected: false,
+            check: true,
             on_change: None,
             on_remove: None,
         }
@@ -2471,6 +2473,13 @@ impl Chip {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Whether a chosen chip grows a check mark (on by default). Without it the chip only
+    /// changes colour, and keeps its size.
+    pub fn check(mut self, check: bool) -> Self {
+        self.check = check;
         self
     }
 
@@ -2490,6 +2499,7 @@ impl RenderOnce for Chip {
         let t = cx.theme().clone();
         let (hovered, over) = hover_state(&self.id, window, cx);
         let selected = self.selected;
+        let show_check = self.check;
         let ink = if selected { t.accent } else { t.fg };
         let rest = if over { t.surface_raised } else { t.surface };
         let lit = t.soft(Tone::Accent);
@@ -2497,7 +2507,7 @@ impl RenderOnce for Chip {
         let line_on = t.accent;
         let tick = div().flex_none().h(px(14.0)).with_spring(
             sub_id(&self.id, "tick"),
-            motion::spring(motion::SNAPPY, flag(selected)),
+            motion::spring(motion::SNAPPY, flag(selected && show_check)),
             move |el, v| {
                 let v = v.clamp(0.0, 1.0);
                 el.child(

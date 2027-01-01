@@ -357,6 +357,12 @@ fn main() {
     let (app, assets) = (gpui_platform::application(), gpui_kit::assets::AllAssets);
 
     app.with_assets(assets).run(|cx| {
+        // Web pictures and generated art, for the picture demos. A browser build has no such client.
+        #[cfg(not(target_family = "wasm"))]
+        cx.set_http_client(std::sync::Arc::new(glint::desktop::PictureCache::new(
+            glint::desktop::data_dir("gallery").join("images"),
+            glint::desktop::CACHE_LIMIT,
+        )));
         #[cfg(target_family = "wasm")]
         if let Err(error) = cx.text_system().add_fonts(vec![
             std::borrow::Cow::Borrowed(include_bytes!("../fonts/InterVariable.ttf")),

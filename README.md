@@ -97,6 +97,12 @@ Also: a title bar, a dockable layout, Markdown, undo and redo history, styled sc
   <img src="assets/readme/ai.png" width="49%" alt="The AI and chat page">
 </p>
 
+## Dashboards and app frames
+`Shell` gives an app its frame: title bar, side menu, screens with optional page transitions, a
+preview control (Normal, Loading, Empty, Error) and an appearance panel. `SideNav` offers six
+sidebar designs; themes come as presets (light mono, soft gradient, dark) with radius, density and
+shadow settings; `WidgetBoard` lets users reorder and hide tiles. See `docs/CATALOG.md`.
+
 ## Theme and motion
 
 Components take colour, radius and shadows from `cx.theme()`, so one change restyles everything:

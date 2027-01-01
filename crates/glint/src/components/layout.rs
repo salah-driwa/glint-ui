@@ -151,6 +151,22 @@ pub enum CardVariant {
     Soft,
     /// Nothing until the pointer is on it.
     Ghost,
+    /// Text colour as the fill and the page colour as the text: a dark card on a light page.
+    Inverted,
+    /// The accent gradient as the fill, white text.
+    Gradient,
+}
+
+/// What a hoverable [`Card`] does under the pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CardHover {
+    /// Rises with a deeper shadow.
+    #[default]
+    Lift,
+    /// Stays put and glows in the accent colour.
+    Glow,
+    /// Stays put; only the border takes the accent.
+    Border,
 }
 
 /// A surface for one thing. `.hoverable()` lifts it under the pointer.
@@ -162,6 +178,8 @@ pub struct Card {
     action: Option<AnyElement>,
     footer: Option<AnyElement>,
     width: Option<f32>,
+    fill: bool,
+    hover_fx: CardHover,
     hoverable: bool,
     on_click: Option<Click>,
     variant: CardVariant,
@@ -182,12 +200,14 @@ impl Card {
             action: None,
             footer: None,
             width: None,
+            fill: false,
+            hover_fx: CardHover::Lift,
             hoverable: false,
             on_click: None,
             variant: CardVariant::Outlined,
             tone: None,
             radius: None,
-            padding: 16.0,
+            padding: -1.0,
             motion: None,
             index: (0, 1),
             children: Vec::new(),
@@ -210,7 +230,7 @@ impl Card {
         self
     }
 
-    /// Space inside the edges, in pixels.
+    /// Space inside the edges, in pixels. Without it the padding is 16 scaled by the density.
     pub fn padding(mut self, padding: f32) -> Self {
         self.padding = padding;
         self
@@ -251,6 +271,19 @@ impl Card {
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// Share the room of a row with the other filling cards, instead of keeping the size of
+    /// the content.
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
+        self
+    }
+
+    /// What the pointer does to a hoverable card.
+    pub fn hover_effect(mut self, fx: CardHover) -> Self {
+        self.hover_fx = fx;
         self
     }
 
@@ -312,14 +345,23 @@ impl RenderOnce for Card {
             .flex_col()
             .flex_grow(1.0)
             .gap_3()
-            .p(px(self.padding))
+            .p(px(if self.padding < 0.0 { t.space(16.0) } else { self.padding }))
             .when_some(self.width, |d, w| d.w(px(w)))
             .rounded(px(self.radius.unwrap_or(t.radius + 4.0)))
             .border_1()
             .bg(match self.variant {
-                CardVariant::Outlined | CardVariant::Elevated => t.surface,
-                CardVariant::Soft => self.tone.map_or(t.surface_raised, |tone| t.soft(tone)),
-                CardVariant::Ghost => t.surface.opacity(0.0),
+                CardVariant::Outlined | CardVariant::Elevated => t.surface.into(),
+                CardVariant::Soft => self.tone.map_or(t.surface_raised, |tone| t.soft(tone)).into(),
+                CardVariant::Ghost => t.surface.opacity(0.0).into(),
+                CardVariant::Inverted => t.fg.into(),
+                CardVariant::Gradient => linear_gradient(
+                    135.0,
+                    linear_color_stop(t.accent, 0.0),
+                    linear_color_stop(t.accent_to, 1.0),
+                ),
+            })
+            .when(matches!(self.variant, CardVariant::Inverted | CardVariant::Gradient), |d| {
+                d.text_color(if self.variant == CardVariant::Gradient { hsla(0.0, 0.0, 1.0, 1.0) } else { t.bg })
             })
             .when(has_head, |d| d.child(head))
             .children(self.children)
@@ -334,22 +376,32 @@ impl RenderOnce for Card {
         let accent = self.tone.map_or(t.accent, |tone| t.tone(tone));
         let (rest, base) = match self.variant {
             CardVariant::Outlined => (self.tone.map_or(t.border, |_| accent.opacity(0.4)), t.shadow_sm()),
-            CardVariant::Elevated => (t.border.opacity(0.0), t.shadow_md()),
+            CardVariant::Elevated | CardVariant::Inverted | CardVariant::Gradient => {
+                (t.border.opacity(0.0), t.shadow_md())
+            }
             CardVariant::Soft | CardVariant::Ghost => (t.border.opacity(0.0), Vec::new()),
         };
         let over = motion::mix(t.border, accent, 0.55);
         let lift = t.shadow_lg();
+        let fx = self.hover_fx;
+        let th = t.clone();
         let lifted = card.with_spring(
             sub_id(&self.id, "lift"),
             motion::spring(motion::SMOOTH, if hover { 1.0 } else { 0.0 }),
             move |card, v| {
                 let v = v.clamp(0.0, 1.0);
-                card.top(px(-3.0 * v))
-                    .border_color(motion::mix(rest, over, v))
-                    .shadow(if v > 0.01 { faded(lift, v) } else { base })
+                let card = card.border_color(motion::mix(rest, over, v));
+                match fx {
+                    CardHover::Lift => card
+                        .top(px(-3.0 * v))
+                        .shadow(if v > 0.01 { faded(lift.clone(), v) } else { base.clone() }),
+                    CardHover::Glow => card.shadow(if v > 0.01 { th.glow(accent, 0.6 * v) } else { base.clone() }),
+                    CardHover::Border => card.shadow(base.clone()),
+                }
             },
         );
-        appear(
+        let fill = self.fill;
+        let body = appear(
             sub_id(&self.id, "appear"),
             self.motion,
             self.index.0,
@@ -362,12 +414,24 @@ impl RenderOnce for Card {
                 .flex()
                 .flex_col()
                 .flex_none()
+                .when(fill, |d| d.w_full())
                 .on_hover(move |over, _, cx| {
                     let over = *over;
                     update(&hovered, cx, |h| *h = over);
                 })
                 .child(lifted),
-        )
+        );
+        if fill {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(body)
+                .into_any_element()
+        } else {
+            body.into_any_element()
+        }
     }
 }
 

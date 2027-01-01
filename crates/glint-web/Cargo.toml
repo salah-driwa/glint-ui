@@ -1,0 +1,18 @@
+[package]
+name = "glint-web"
+description = "A hidden web page in its own process, read by a GPUI app."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+anyhow.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tao.workspace = true
+wry.workspace = true
+
+[lints]
+workspace = true

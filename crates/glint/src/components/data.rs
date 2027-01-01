@@ -205,7 +205,15 @@ impl Cell {
         }
     }
 
-    /// An element of your own, sorted and filtered as `text`.
+    /// Sort by this number instead of by the text: a custom cell that shows a bar or a badge
+    /// still orders by its value.
+    pub fn sort_key(mut self, key: f64) -> Self {
+        self.number = Some(key);
+        self
+    }
+
+    /// An element of your own, sorted and filtered as `text`. Add [`Cell::sort_key`] to sort
+    /// by a number.
     pub fn custom<E: IntoElement + 'static>(
         text: impl Into<SharedString>,
         f: impl Fn(&mut Window, &mut App) -> E + 'static,
@@ -2070,7 +2078,10 @@ pub struct Stat {
     number: Option<(f32, Format)>,
     delta: Option<f32>,
     icon: Option<SharedString>,
-    width: f32,
+    width: Option<f32>,
+    chart: Option<AnyElement>,
+    caption: Option<SharedString>,
+    footer: Option<AnyElement>,
     tone: Tone,
     variant: CardVariant,
     size: Size,
@@ -2088,7 +2099,10 @@ impl Stat {
             number: None,
             delta: None,
             icon: None,
-            width: 190.0,
+            width: Some(190.0),
+            chart: None,
+            caption: None,
+            footer: None,
             tone: Tone::Accent,
             variant: CardVariant::Outlined,
             size: Size::Md,
@@ -2120,7 +2134,31 @@ impl Stat {
     }
 
     pub fn width(mut self, width: f32) -> Self {
-        self.width = width;
+        self.width = Some(width);
+        self
+    }
+
+    /// No fixed width: the card shares the room of its row with the other cards that fill.
+    pub fn fill(mut self) -> Self {
+        self.width = None;
+        self
+    }
+
+    /// A small chart, ring or bars beside the figure: a `Sparkline`, a `RingProgress`, anything.
+    pub fn chart(mut self, chart: impl IntoElement) -> Self {
+        self.chart = Some(chart.into_any_element());
+        self
+    }
+
+    /// Quiet text after the change, such as "vs last month".
+    pub fn caption(mut self, caption: impl Into<SharedString>) -> Self {
+        self.caption = Some(caption.into());
+        self
+    }
+
+    /// Something under the card's content, such as a "See orders" link.
+    pub fn footer(mut self, footer: impl IntoElement) -> Self {
+        self.footer = Some(footer.into_any_element());
         self
     }
 
@@ -2170,6 +2208,10 @@ impl RenderOnce for Stat {
             Size::Md => (26.0, 16.0),
             Size::Lg => (36.0, 22.0),
         };
+        let pad = t.space(pad);
+        let loud = matches!(self.variant, CardVariant::Inverted | CardVariant::Gradient);
+        let quiet = if loud { t.bg.opacity(0.7) } else { t.fg_muted };
+        let quiet = if self.variant == CardVariant::Gradient { hsla(0.0, 0.0, 1.0, 0.8) } else { quiet };
         let figure = div().text_size(px(text)).font_weight(FontWeight::BOLD);
         let figure = match self.number {
             Some((value, format)) => {
@@ -2194,11 +2236,14 @@ impl RenderOnce for Stat {
         };
         let mut card = Card::new(sub_id(&self.id, "card"))
             .hoverable()
-            .width(self.width)
             .padding(pad)
             .variant(self.variant)
             .motion(how)
             .index(index, count);
+        card = match self.width {
+            Some(w) => card.width(w),
+            None => card.fill(),
+        };
         if self.variant == CardVariant::Soft {
             card = card.tone(self.tone);
         }
@@ -2212,32 +2257,48 @@ impl RenderOnce for Stat {
                 .items_center()
                 .justify_between()
                 .text_size(px(12.0))
-                .text_color(t.fg_muted)
+                .text_color(quiet)
                 .child(view.probe())
                 .child(self.label)
                 .when_some(self.icon, |d, name| {
                     d.child(pop_icon(&view, how, "icon", name, 15.0, t.tone(self.tone)))
                 }),
         )
-        .child(figure)
-        .when_some(self.delta, |d, delta| {
-            let up = delta >= 0.0;
-            let color = if up { t.success } else { t.danger };
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .justify_between()
+                .gap_3()
+                .child(figure)
+                .children(self.chart),
+        )
+        .when(self.delta.is_some() || self.caption.is_some(), |d| {
             d.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .text_size(px(12.0))
-                    .text_color(color)
-                    .child(
-                        Icon::new(if up { "trending-up" } else { "trending-down" })
-                            .size(13.0)
-                            .color(color),
-                    )
-                    .child(format!("{delta:+.1}%")),
+                    .children(self.delta.map(|delta| {
+                        let up = delta >= 0.0;
+                        let color = if loud { quiet.opacity(1.0) } else if up { t.success } else { t.danger };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_color(color)
+                            .child(
+                                Icon::new(if up { "trending-up" } else { "trending-down" })
+                                    .size(13.0)
+                                    .color(color),
+                            )
+                            .child(format!("{delta:+.1}%"))
+                    }))
+                    .children(self.caption.map(|c| div().text_color(quiet).child(c))),
             )
         })
+        .children(self.footer)
     }
 }
 
@@ -4253,5 +4314,18 @@ impl RenderOnce for SwipeRow {
             self.index.1,
         )
         .child(frame)
+    }
+}
+
+#[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    #[test]
+    fn a_custom_cell_sorts_by_its_key() {
+        let big = Cell::custom("9", |_, _| div()).sort_key(90.0);
+        let small = Cell::custom("10", |_, _| div()).sort_key(10.0);
+        // Text order would put "10" first.
+        assert_eq!(big.order(&small), std::cmp::Ordering::Greater);
     }
 }

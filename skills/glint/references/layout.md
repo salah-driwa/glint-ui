@@ -5,7 +5,15 @@
 ### CardVariant
 
 ```rust
-CardVariant::{Outlined, Elevated, Soft, Ghost}
+CardVariant::{Outlined, Elevated, Soft, Ghost, Inverted, Gradient}
+```
+
+### CardHover
+
+What a hoverable [`Card`] does under the pointer.
+
+```rust
+CardHover::{Lift, Glow, Border}
 ```
 
 ### Card
@@ -25,6 +33,8 @@ pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self
 pub fn action(mut self, action: impl IntoElement) -> Self
 pub fn footer(mut self, footer: impl IntoElement) -> Self
 pub fn width(mut self, width: f32) -> Self
+pub fn fill(mut self) -> Self
+pub fn hover_effect(mut self, fx: CardHover) -> Self
 pub fn hoverable(mut self) -> Self
 pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self
 ```

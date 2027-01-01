@@ -195,6 +195,7 @@ A small pill that can be picked, and removed.
 pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self
 pub fn icon(mut self, icon: impl Into<SharedString>) -> Self
 pub fn selected(mut self, selected: bool) -> Self
+pub fn check(mut self, check: bool) -> Self
 pub fn on_change(mut self, f: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self
 pub fn on_remove(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self
 ```

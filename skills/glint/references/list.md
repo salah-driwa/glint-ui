@@ -11,6 +11,7 @@ pub fn new(key: impl Into<SharedString>, label: impl Into<SharedString>) -> Self
 pub fn detail(mut self, detail: impl Into<SharedString>) -> Self
 pub fn icon(mut self, icon: impl Into<SharedString>) -> Self
 pub fn keywords(mut self, words: impl Into<SharedString>) -> Self
+pub fn height(mut self, height: f32) -> Self
 pub fn disabled(mut self, disabled: bool) -> Self
 pub fn key(&self) -> &SharedString
 pub fn label(&self) -> &SharedString

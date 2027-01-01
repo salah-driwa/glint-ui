@@ -1,3 +1,4 @@
+use glint::components::shell::{Shell, page};
 use glint::components::button::{Button, ButtonVariant, Size};
 use glint::components::workbench::{StatusBar, StatusItem, TitleBar, Toolbar};
 use glint::{
@@ -39,6 +40,7 @@ pub fn demos() -> Vec<Demo> {
             sidebar_nested,
         ),
         demo("History", "Undo and redo for any value", history),
+        demo("Shell", "Title bar, side menu, theme switch and a screen", shell),
     ]
 }
 
@@ -509,5 +511,27 @@ fn history(window: &mut Window, cx: &mut App) -> AnyElement {
         .child(button("redo", "Redo", !can_redo, 1))
         .child(button("bump", "Add one", false, 0))
         .child(div().child(value.to_string()))
+        .into_any_element()
+}
+
+fn shell(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (selected, select) = index("shell-screen", 0, window, cx);
+    let t = cx.theme().clone();
+    div()
+        .w_full()
+        .h(px(320.0))
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .overflow_hidden()
+        .child(
+            Shell::new("Planner", "folder")
+                .status("sample data")
+                .item("house", "Home")
+                .item("inbox", "Inbox")
+                .selected(selected)
+                .on_select(move |ix, window, cx| select(&ix, window, cx))
+                .child(page("shell-page", [div().child(format!("Screen {}", selected + 1)).into_any_element()])),
+        )
         .into_any_element()
 }

@@ -15,7 +15,7 @@ pub fn badge(mut self, text: impl Into<SharedString>) -> Self
 ### TabsVariant
 
 ```rust
-TabsVariant::{Underline, Pill}
+TabsVariant::{Underline, Pill, Solid}
 ```
 
 ### Tabs
@@ -95,8 +95,27 @@ pub fn badge(mut self, text: impl Into<SharedString>) -> Self
 pub fn section(mut self, title: impl Into<SharedString>) -> Self
 pub fn child(mut self, item: NavItem) -> Self
 pub fn closed(mut self) -> Self
+pub fn avatar(mut self, url: impl Into<SharedString>) -> Self
+pub fn unread(mut self, unread: bool) -> Self
+pub fn show_first(mut self, n: usize) -> Self
 pub fn suffix(mut self, draw: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self
 pub fn disabled(mut self, disabled: bool) -> Self
+```
+
+### SidebarMode
+
+How much of a [`Sidebar`] shows.
+
+```rust
+SidebarMode::{Expanded, Rail, Floating, Hidden}
+```
+
+### Side
+
+Which edge a sidebar sits at.
+
+```rust
+Side::{Left, Right}
 ```
 
 ### Sidebar
@@ -105,6 +124,8 @@ A side menu that narrows to icons. Give it a parent with a height. Items are num
 
 ```rust
 pub fn new(id: impl Into<ElementId>) -> Self
+pub fn mode(mut self, mode: SidebarMode) -> Self
+pub fn side(mut self, side: Side) -> Self
 pub fn title(mut self, title: impl Into<SharedString>) -> Self
 pub fn item(mut self, item: NavItem) -> Self
 pub fn selected(mut self, ix: usize) -> Self
@@ -724,6 +745,32 @@ fn history(window: &mut Window, cx: &mut App) -> AnyElement {
         .child(button("redo", "Redo", !can_redo, 1))
         .child(button("bump", "Add one", false, 0))
         .child(div().child(value.to_string()))
+        .into_any_element()
+}
+```
+
+### Shell
+
+```rust
+fn shell(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (selected, select) = index("shell-screen", 0, window, cx);
+    let t = cx.theme().clone();
+    div()
+        .w_full()
+        .h(px(320.0))
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.border)
+        .overflow_hidden()
+        .child(
+            Shell::new("Planner", "folder")
+                .status("sample data")
+                .item("house", "Home")
+                .item("inbox", "Inbox")
+                .selected(selected)
+                .on_select(move |ix, window, cx| select(&ix, window, cx))
+                .child(page("shell-page", [div().child(format!("Screen {}", selected + 1)).into_any_element()])),
+        )
         .into_any_element()
 }
 ```

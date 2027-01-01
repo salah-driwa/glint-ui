@@ -26,6 +26,7 @@ pub fn bordered(mut self, bordered: bool) -> Self
 pub fn selectable(mut self) -> Self
 pub fn selected<S: Into<SharedString>>(mut self, keys: impl IntoIterator<Item = S>) -> Self
 pub fn on_select( mut self, f: impl Fn(&Vec<SharedString>, &mut Window, &mut App) + 'static, ) -> Self
+pub fn select_on_click(mut self) -> Self
 pub fn sort(mut self, sort: Option<GridSort>) -> Self
 pub fn on_sort( mut self, f: impl Fn(&Option<GridSort>, &mut Window, &mut App) + 'static, ) -> Self
 pub fn page_size(mut self, size: usize) -> Self

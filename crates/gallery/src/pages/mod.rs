@@ -7,6 +7,7 @@ mod ai;
 mod backgrounds;
 mod charts;
 mod controls;
+mod dashboard;
 mod data;
 mod datetime;
 mod feedback;
@@ -37,6 +38,7 @@ pub const PAGES: &[Page] = &[
     page("Structure", "Layout", layout::demos),
     page("Structure", "Navigation", navigation::demos),
     page("Structure", "Overlays", overlays::demos),
+    page("Data", "Dashboards", dashboard::demos),
     page("Data", "Data display", data::demos),
     page("Data", "Charts", charts::demos),
     page("Data", "Feedback", feedback::demos),

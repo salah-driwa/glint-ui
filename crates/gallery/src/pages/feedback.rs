@@ -3,7 +3,10 @@ use glint::{
         button::{Button, ButtonVariant, Size},
         controls::{SegmentedControl, Switch},
         feedback::*,
+        loading::{Load, nothing},
+        pictures::{art_url, web_picture},
         pickers::Select,
+        skeletons,
     },
     prelude::*,
     reveal::{self, Entrance, Motion},
@@ -28,6 +31,9 @@ pub fn demos() -> Vec<Demo> {
         demo("MultiStepLoader", "Stages ticking off", steps),
         demo("StatusDot", "Live indicators", status),
         demo("LiquidGauge", "A filling vessel", liquid),
+        demo("Screen skeletons", "Whole screens before they load", screen_skeletons),
+        demo("Load", "Loading, failed and empty, in one place", load_states),
+        demo("Web pictures", "Shimmer until the picture arrives", web_pictures),
     ]
 }
 
@@ -332,6 +338,45 @@ fn skeleton(_: &mut Window, _: &mut App) -> AnyElement {
                 .child(Skeleton::new("fb-k3"))
                 .child(Skeleton::new("fb-k4").width(250.0)),
         )
+        .into_any_element()
+}
+
+fn screen_skeletons(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (kind, kinds) = choice("screen", ["Cards", "Rows", "Posts", "Profile", "Stats", "Table"], 0, window, cx);
+    let screen = match kind {
+        0 => skeletons::cards(2, 240.0),
+        1 => skeletons::rows(3),
+        2 => skeletons::posts(1, 360.0),
+        3 => skeletons::profile(2),
+        4 => skeletons::stats(3),
+        _ => skeletons::table(5),
+    };
+    column().w_full().child(row().child(kinds)).child(screen).into_any_element()
+}
+
+fn load_states(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (state, states) = choice("load", ["Loading", "Ready", "Failed", "Empty"], 0, window, cx);
+    let load: Load<&str> = match state {
+        0 => Load::Loading,
+        2 => Load::Failed("The server did not answer.".into()),
+        _ => Load::Ready(if state == 1 { "Three new messages." } else { "" }),
+    };
+    let view = load.view(
+        || skeletons::rows(2),
+        |text| match *text {
+            "" => nothing("No messages", "New ones appear here."),
+            text => div().child(text).into_any_element(),
+        },
+    );
+    column().w_full().child(row().child(states)).child(view).into_any_element()
+}
+
+// On the desktop the gallery loads through `desktop::PictureCache`; a browser shows the fallback
+// for generated art, since nothing there serves it.
+fn web_pictures(_: &mut Window, _: &mut App) -> AnyElement {
+    row()
+        .child(web_picture(&art_url(7, 320, 180), 240.0, 135.0, 12.0))
+        .child(web_picture("https://example.invalid/missing.png", 135.0, 135.0, 12.0))
         .into_any_element()
 }
 

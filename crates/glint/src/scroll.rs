@@ -46,8 +46,26 @@ pub struct ScrollbarStyle {
     pub visibility: ScrollbarVisibility,
 }
 
+thread_local! {
+    static BASE: std::cell::Cell<Option<ScrollbarStyle>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restyle every scrollbar that is not given a style of its own: the shell's pages, lists,
+/// grids and `ScrollView`s. Call before opening windows, or repaint after.
+pub fn set_default_style(style: ScrollbarStyle, cx: &mut gpui::App) {
+    BASE.with(|b| b.set(Some(style)));
+    cx.refresh_windows();
+}
+
 impl Default for ScrollbarStyle {
     fn default() -> Self {
+        BASE.with(|b| b.get()).unwrap_or_else(ScrollbarStyle::standard)
+    }
+}
+
+impl ScrollbarStyle {
+    /// The built-in look, whatever `set_default_style` chose.
+    pub fn standard() -> Self {
         ScrollbarStyle {
             width: 8.0,
             hover_width: 12.0,

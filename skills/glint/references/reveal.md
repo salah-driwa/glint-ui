@@ -35,6 +35,7 @@ pub fn style<E: Styled>(&self, el: E, v: f32) -> E
 Whether a component has been on screen, and the id its entrance should use.
 
 ```rust
+pub fn replayed(mut self, replay: &Option<gpui::SharedString>) -> Self
 pub fn probe(&self) -> impl IntoElement + use<>
 ```
 
